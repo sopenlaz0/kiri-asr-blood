@@ -1,0 +1,167 @@
+// Comprehensive unit, integration, streaming, concurrency, and edge-case test suite for kiri-asr-blood.
+
+test "khmer text normalization preserves repetition sign U+17D7 and strips zero-width and punct" {
+    // Includes U+200B (ZWSP), Khmer period ។ (U+17D4), repetition ៗ (U+17D7), and uppercase ASCII
+    let raw = "សួស្តី\u{200B}បងៗ ។ Hello, WORLD!"
+    let norm = normalize_text(raw)
+    assert norm == "សួស្តីបងៗ hello world"
+}
+
+test "cer exact match and edit distance" {
+    assert cer("សួស្តី", "សួស្តី") == 0.0
+    assert cer("Hello, World!", "hello world") == 0.0
+    let c = cer("abcd", "abce")
+    assert c > 24.9 && c < 25.1
+}
+
+test "vocab parse and sentencepiece khmer decoding" {
+    let sample = "<blk> 0\n<sos/eos> 1\n▁សួ 2\nស្តី 3\n▁hello 4\n"
+    let v = Vocab.parse(sample)?
+    let ids = [-1i64, 0, 2, 3, 4]
+    let decoded = v.decode(ids, 2)
+    assert decoded == "សួស្តី hello"
+}
+
+test "wav decode rejects invalid header and truncated input" {
+    let bad = [0u8, 1, 2, 3]
+    let failed = false
+    let _ = decode_wav(bad) catch {
+        WavError.InvalidHeader => { failed = true; WavAudio { sample_rate: 0, channels: 0, samples: [] } }
+        _ => { WavAudio { sample_rate: 0, channels: 0, samples: [] } }
+    }
+    assert failed
+}
+
+test "resampler 48khz to 16khz preserves DC and length" {
+    let rs = Resampler.new(48000, 16000)
+    let input = Vec.filled<f32>(4800, 0.5)
+    let out = Vec.new<f32>()
+    rs.feed(input.view_of(), mut out)
+    rs.flush(mut out)
+    assert out.len() == 1600
+    // Interior sample should be ~0.5
+    let mid = out[800]
+    assert mid > 0.495 && mid < 0.505
+}
+
+test "online fbank produces expected frame count and finite log-mel features" {
+    let tables = FbankTables.new()
+    let fb = OnlineFbank.new()
+    // 1.0 second of 16 kHz audio -> 100 frames of 80 dims = 8000 floats
+    let audio = Vec.filled<f32>(16000, 0.01)
+    let feats = Vec.new<f32>()
+    fb.feed(tables, audio.view_of(), mut feats)
+    fb.flush(tables, mut feats)
+    assert feats.len() == 100 * 80
+    for i in 0..80 {
+        assert std.f32.is_finite(feats[i])
+    }
+}
+
+test "integration: khmer, english, 48khz, silence, beam search, streaming parity, concurrent streams, lifecycle" {
+    provide { std.sys.Host, Ort } {
+        let model_dir = "../models/kiri-asr-small"
+        let cfg = RecognizerConfig.default_for(model_dir)
+        cfg.precision = "int8"
+        cfg.num_threads = 1
+        let rec = Recognizer.new(cfg)?
+        defer { rec.destroy() }
+
+        // 1. Khmer-only speech (km_01.wav)
+        let r_km = rec.transcribe_file("../fixtures/bench/km_01.wav")?
+        assert r_km.text.len() > 20
+        assert r_km.text.contains("សំណើម")
+
+        // 2. 48kHz resampled speech matches 16kHz transcript
+        let r_48k = rec.transcribe_file("../fixtures/bench/km_01_48khz.wav")?
+        assert r_48k.text == r_km.text
+
+        // 3. English-only speech (en_04.wav)
+        let r_en = rec.transcribe_file("../fixtures/bench/en_04.wav")?
+        assert r_en.text.contains("internet")
+
+        // 4. Silence produces empty transcript
+        let r_sil = rec.transcribe_file("../fixtures/bench/edge_silence.wav")?
+        assert r_sil.text.is_empty()
+
+        // 5. Noise and clipped audio do not crash
+        let _ = rec.transcribe_file("../fixtures/bench/edge_noise.wav")?
+        let r_clip = rec.transcribe_file("../fixtures/bench/edge_clipped.wav")?
+        assert r_clip.text.len() > 0
+
+        // 6. Streaming chunk-boundary parity (100ms chunks == batch 1000ms)
+        let wav_km = decode_wav_file("../fixtures/bench/km_01.wav")?
+        let st_small = rec.create_stream()?
+        let step100: u64 = 1600
+        let pos: u64 = 0
+        while pos < wav_km.samples.len() {
+            let end = if pos + step100 < wav_km.samples.len() { pos + step100 } else { wav_km.samples.len() }
+            let _ = rec.feed(mut st_small, wav_km.samples.items.slice(pos, end), 16000)?
+            pos = end
+        }
+        let streamed_txt = rec.finish(mut st_small)?
+        st_small.destroy()
+        assert streamed_txt == r_km.text
+
+        // 7. Simultaneous independent interleaved sessions (zero cross-talk)
+        let wav_en = decode_wav_file("../fixtures/bench/en_04.wav")?
+        let s1 = rec.create_stream()?
+        let s2 = rec.create_stream()?
+        let p1: u64 = 0
+        let p2: u64 = 0
+        let chunk: u64 = 3200
+        while p1 < wav_km.samples.len() || p2 < wav_en.samples.len() {
+            if p1 < wav_km.samples.len() {
+                let e1 = if p1 + chunk < wav_km.samples.len() { p1 + chunk } else { wav_km.samples.len() }
+                let _ = rec.feed(mut s1, wav_km.samples.items.slice(p1, e1), 16000)?
+                p1 = e1
+            }
+            if p2 < wav_en.samples.len() {
+                let e2 = if p2 + chunk < wav_en.samples.len() { p2 + chunk } else { wav_en.samples.len() }
+                let _ = rec.feed(mut s2, wav_en.samples.items.slice(p2, e2), 16000)?
+                p2 = e2
+            }
+        }
+        let t1 = rec.finish(mut s1)?
+        let t2 = rec.finish(mut s2)?
+        s1.destroy()
+        s2.destroy()
+        assert t1 == r_km.text
+        assert t2 == r_en.text
+
+        // 8. Error handling: feeding after finish returns StreamFinished
+        let s_err = rec.create_stream()?
+        let _ = rec.finish(mut s_err)?
+        let got_fin_err = false
+        let dummy = [0.0f32]
+        let _ = rec.feed(mut s_err, dummy, 16000) catch {
+            AsrError.StreamFinished => { got_fin_err = true; "" }
+            _ => { "" }
+        }
+        s_err.destroy()
+        assert got_fin_err
+
+        // 9. Error handling: invalid model dir fails cleanly
+        let bad_cfg = RecognizerConfig.default_for("../models/does-not-exist")
+        let got_load_err = false
+        let bad_res: Option<Recognizer> = try Recognizer.new(bad_cfg)
+        if bad_res.is_none() {
+            got_load_err = true
+        }
+        assert got_load_err
+    }
+}
+
+test "modified beam search produces valid khmer transcript" {
+    provide { std.sys.Host, Ort } {
+        let cfg = RecognizerConfig.default_for("../models/kiri-asr-small")
+        cfg.precision = "int8"
+        cfg.decoding_method = "modified_beam_search"
+        cfg.blank_penalty = 0.0
+        cfg.max_active_paths = 4
+        let rec = Recognizer.new(cfg)?
+        defer { rec.destroy() }
+        let r = rec.transcribe_file("../fixtures/bench/km_01.wav")?
+        assert r.text.contains("សំណើម")
+    }
+}

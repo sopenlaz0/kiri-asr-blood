@@ -154,7 +154,8 @@ pub fn Recognizer.new(cfg: RecognizerConfig) -> Recognizer needs { std.sys.Fs, O
         let c_enc = std.ffi.CStr.from_str(enc_path)?
         let c_dec = std.ffi.CStr.from_str(dec_path)?
         let c_join = std.ffi.CStr.from_str(join_path)?
-        Ort.model_load(env_h, c_enc, c_dec, c_join, cfg.num_threads, provider_id, spin_flag)
+        let opt_lvl: i32 = if cfg.precision == "int8" { 0 } else { 99 }
+            Ort.model_load(env_h, c_enc, c_dec, c_join, cfg.num_threads, provider_id, spin_flag, opt_lvl)
     }
     if model_h == 0 {
         Ort.env_destroy(env_h)

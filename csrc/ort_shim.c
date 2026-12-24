@@ -14,6 +14,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <time.h>
+#include <dlfcn.h>
 
 #if defined(__APPLE__)
 #include <sys/resource.h>
@@ -121,8 +122,42 @@ static size_t elem_size_of(ONNXTensorElementDataType t) {
     }
 }
 
+typedef const OrtApiBase* (ORT_API_CALL *OrtGetApiBaseFn)(void);
+static void* g_ort_dl = NULL;
+static OrtGetApiBaseFn g_ort_get_api_base = NULL;
+
+static int load_ort_lib(void) {
+    if (g_ort_get_api_base) return 0;
+    const char* env_path = getenv("KIRI_ORT_LIB");
+    const char* candidates[8];
+    int nc = 0;
+    if (env_path && env_path[0]) candidates[nc++] = env_path;
+#if defined(__APPLE__)
+    candidates[nc++] = "third_party/onnxruntime/lib/libonnxruntime.dylib";
+    candidates[nc++] = "../third_party/onnxruntime/lib/libonnxruntime.dylib";
+    candidates[nc++] = "libonnxruntime.dylib";
+#else
+    candidates[nc++] = "third_party/onnxruntime/lib/libonnxruntime.so";
+    candidates[nc++] = "../third_party/onnxruntime/lib/libonnxruntime.so";
+    candidates[nc++] = "/working_dir/c_78952ee56b6d2870/kiri-asr-blood/third_party/onnxruntime/lib/libonnxruntime.so";
+    candidates[nc++] = "libonnxruntime.so.1";
+    candidates[nc++] = "libonnxruntime.so";
+#endif
+    for (int i = 0; i < nc; i++) {
+        g_ort_dl = dlopen(candidates[i], RTLD_NOW | RTLD_LOCAL);
+        if (g_ort_dl) {
+            g_ort_get_api_base = (OrtGetApiBaseFn)dlsym(g_ort_dl, "OrtGetApiBase");
+            if (g_ort_get_api_base) return 0;
+            dlclose(g_ort_dl);
+            g_ort_dl = NULL;
+        }
+    }
+    return -1;
+}
+
 uint64_t kiri_ort_env_create(void) {
-    const OrtApiBase* base = OrtGetApiBase();
+    if (load_ort_lib() != 0) return 0;
+    const OrtApiBase* base = g_ort_get_api_base();
     if (!base) return 0;
     const OrtApi* api = base->GetApi(ORT_API_VERSION);
     if (!api) return 0;
@@ -171,7 +206,8 @@ uint64_t kiri_ort_model_load(
     const char* join_path,
     int32_t num_threads,
     int32_t provider_id,
-    int32_t disable_spinning
+    int32_t disable_spinning,
+    int32_t graph_opt_level
 ) {
     if (!env_h || !enc_path || !dec_path || !join_path) return 0;
     KiriOrtEnv* env = (KiriOrtEnv*)(uintptr_t)env_h;
@@ -188,7 +224,11 @@ uint64_t kiri_ort_model_load(
     int threads = num_threads > 0 ? num_threads : 1;
     if (check_status(api, api->SetIntraOpNumThreads(so, threads), m->last_error, sizeof(m->last_error)) != 0) goto fail;
     if (check_status(api, api->SetInterOpNumThreads(so, 1), m->last_error, sizeof(m->last_error)) != 0) goto fail;
-    if (check_status(api, api->SetSessionGraphOptimizationLevel(so, ORT_ENABLE_ALL), m->last_error, sizeof(m->last_error)) != 0) goto fail;
+    GraphOptimizationLevel opt_lvl = ORT_ENABLE_ALL;
+    if (graph_opt_level == 0) opt_lvl = ORT_DISABLE_ALL;
+    else if (graph_opt_level == 1) opt_lvl = ORT_ENABLE_BASIC;
+    else if (graph_opt_level == 2) opt_lvl = ORT_ENABLE_EXTENDED;
+    if (check_status(api, api->SetSessionGraphOptimizationLevel(so, opt_lvl), m->last_error, sizeof(m->last_error)) != 0) goto fail;
     if (check_status(api, api->SetSessionLogSeverityLevel(so, 3), m->last_error, sizeof(m->last_error)) != 0) goto fail;
     if (disable_spinning) {
         OrtStatus* sp_st = api->AddSessionConfigEntry(so, "session.intra_op.allow_spinning", "0");

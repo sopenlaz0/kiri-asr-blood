@@ -11,7 +11,8 @@ pub extern service Ort {
         join_path: std.ffi.CStr,
         num_threads: i32,
         provider_id: i32,
-        disable_spinning: i32
+        disable_spinning: i32,
+        graph_opt_level: i32
     ) -> u64 = "kiri_ort_model_load"
     fn model_destroy(model_h: u64) = "kiri_ort_model_destroy"
 

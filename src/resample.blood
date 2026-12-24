@@ -1,7 +1,7 @@
-// Pure Blood streaming band-limited windowed-sinc resampler (Kaldi LinearResample compatible).
-// Uses a precomputed polyphase FIR filter table for rational sample-rate ratios
-// (e.g. 48k->16k has only 1 phase; 44.1k->16k has 160 phases), achieving >1,000x speedup
-// over Python's on-the-fly numpy.sinc computation while preserving numerical parity.
+// Pure Blood SIMD-accelerated streaming band-limited windowed-sinc resampler.
+// Matches Kaldi LinearResample / kiri-asr (cutoff = 0.99 * 0.5 * min(r_in, r_out),
+// 6 zero crossings, Hann window), accelerated with precomputed 8-wide padded polyphase
+// FIR kernels and native Blood `std.simd.f32x8` FMA (AVX2 on x86_64, NEON on ARM64).
 
 const ZEROS: f64 = 6.0
 
@@ -17,7 +17,6 @@ fn gcd_u64(a: u64, b: u64) -> u64 {
 }
 
 fn sinc_pi(x: f64) -> f64 {
-    // numpy.sinc(x) = sin(pi * x) / (pi * x)
     let ax = if x < 0.0 { -x } else { x }
     if ax < 1e-12 {
         1.0
@@ -27,6 +26,20 @@ fn sinc_pi(x: f64) -> f64 {
     }
 }
 
+@overflow(wrap)
+@inline
+fn dot_f32x8(buf: [f32], b_base: u64, weights: [f32], w_base: u64, taps_padded: u64) -> f32 {
+    let acc = std.simd.f32x8.splat(0.0)
+    let ti: u64 = 0
+    while ti < taps_padded {
+        let vb = std.simd.f32x8.load_slice(buf, b_base + ti)
+        let vw = std.simd.f32x8.load_slice(weights, w_base + ti)
+        acc = std.simd.f32x8.fma(vb, vw, acc)
+        ti += 8
+    }
+    std.simd.f32x8.reduce_add(acc)
+}
+
 pub struct Resampler {
     pub rate_in: u64
     pub rate_out: u64
@@ -34,9 +47,10 @@ pub struct Resampler {
     priv width: f64
     priv half: i64
     priv taps: u64
+    priv taps_padded: u64
     priv up: u64
     priv use_polyphase: bool
-    priv poly_weights: Vec<f32> // [up * taps] when use_polyphase is true
+    priv poly_weights: Vec<f32> // [up * taps_padded]
     priv buf: Vec<f32>
     priv buf_head: u64
     priv buf_start: i64
@@ -50,6 +64,7 @@ pub fn Resampler.new(rate_in: u64, rate_out: u64) -> Resampler {
     let width = ZEROS / (2.0 * cutoff)
     let half = std.f64.ceil(width * rate_in.to_f64()).to_i64()
     let taps = (2 * half + 2).to_u64()
+    let taps_padded = ((taps + 7) / 8) * 8
 
     let g = gcd_u64(rate_in, rate_out)
     let up = rate_out / g
@@ -57,7 +72,7 @@ pub fn Resampler.new(rate_in: u64, rate_out: u64) -> Resampler {
     let poly = Vec.new<f32>()
 
     if use_poly {
-        poly = Vec.with_capacity<f32>(up * taps)
+        poly = Vec.with_capacity<f32>(up * taps_padded)
         let r_in_f = rate_in.to_f64()
         let r_out_f = rate_out.to_f64()
         for phase in 0..up {
@@ -77,6 +92,9 @@ pub fn Resampler.new(rate_in: u64, rate_out: u64) -> Resampler {
                 }
                 poly.push(w.to_f32())
             }
+            for _ in taps..taps_padded {
+                poly.push(0.0)
+            }
         }
     }
 
@@ -87,6 +105,7 @@ pub fn Resampler.new(rate_in: u64, rate_out: u64) -> Resampler {
         width: width
         half: half
         taps: taps
+        taps_padded: taps_padded
         up: up
         use_polyphase: use_poly
         poly_weights: move poly
@@ -98,6 +117,7 @@ pub fn Resampler.new(rate_in: u64, rate_out: u64) -> Resampler {
     }
 }
 
+@overflow(wrap)
 fn Resampler.produce(mut me: Resampler, last_out: i64, mut out: Vec<f32>) {
     if last_out <= me.n_out {
         return
@@ -105,32 +125,34 @@ fn Resampler.produce(mut me: Resampler, last_out: i64, mut out: Vec<f32>) {
     let r_in_f = me.rate_in.to_f64()
     let r_out_f = me.rate_out.to_f64()
     let buf_len = (me.buf.len() - me.buf_head).to_i64()
+    let n_new = (last_out - me.n_out).to_u64()
+    out.reserve(n_new)
 
     if me.use_polyphase {
+        let buf_view = me.buf.view_of()
+        let w_view = me.poly_weights.view_of()
         let k = me.n_out
+        let ratio = r_in_f / r_out_f
+        let pad_i = me.taps_padded.to_i64()
         while k < last_out {
-            let t = k.to_f64() / r_out_f
-            let centre = std.f64.floor(t * r_in_f).to_i64()
+            let centre = std.f64.floor(k.to_f64() * ratio).to_i64()
             let phase = (k.to_u64()) % me.up
-            let w_base = phase * me.taps
+            let w_base = phase * me.taps_padded
             let start_rel = centre - me.half - me.buf_start
 
-            let acc: f32 = 0.0
-            if start_rel >= 0 && start_rel + me.taps.to_i64() <= buf_len {
-                // Fast interior path: zero bounds checks inside inner loop
-                let b_base = me.buf_head + start_rel.to_u64()
-                for ti in 0..me.taps {
-                    acc += me.buf[b_base + ti] * me.poly_weights[w_base + ti]
-                }
+            if start_rel >= 0 && start_rel + pad_i <= buf_len {
+                let acc = dot_f32x8(buf_view, me.buf_head + start_rel.to_u64(), w_view, w_base, me.taps_padded)
+                out.push(acc)
             } else {
+                let acc: f32 = 0.0
                 for ti in 0..me.taps {
                     let rel = start_rel + ti.to_i64()
                     if rel >= 0 && rel < buf_len {
-                        acc += me.buf[me.buf_head + rel.to_u64()] * me.poly_weights[w_base + ti]
+                        acc += buf_view[me.buf_head + rel.to_u64()] * w_view[w_base + ti]
                     }
                 }
+                out.push(acc)
             }
-            out.push(acc)
             k += 1
         }
     } else {
@@ -166,7 +188,6 @@ fn Resampler.produce(mut me: Resampler, last_out: i64, mut out: Vec<f32>) {
         let drop = if drop_i > buf_len { buf_len } else { drop_i }
         me.buf_head += drop.to_u64()
         me.buf_start += drop
-        // Compact buffer occasionally to keep memory bounded
         if me.buf_head >= 4096 && me.buf_head * 2 >= me.buf.len() {
             let rem = me.buf.len() - me.buf_head
             for i in 0..rem {
@@ -179,6 +200,7 @@ fn Resampler.produce(mut me: Resampler, last_out: i64, mut out: Vec<f32>) {
 }
 
 pub fn Resampler.feed(mut me: Resampler, samples: [f32], mut out: Vec<f32>) {
+    me.buf.reserve(samples.len())
     for i in 0..samples.len() {
         me.buf.push(samples[i])
     }
