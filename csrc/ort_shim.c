@@ -143,6 +143,7 @@ static int load_ort_lib(void) {
 #if defined(__APPLE__)
     candidates[nc++] = "third_party/onnxruntime/lib/libonnxruntime.dylib";
     candidates[nc++] = "../third_party/onnxruntime/lib/libonnxruntime.dylib";
+    candidates[nc++] = "/opt/homebrew/lib/libonnxruntime.dylib";
     candidates[nc++] = "libonnxruntime.dylib";
 #else
     candidates[nc++] = "third_party/onnxruntime/lib/libonnxruntime.so";
@@ -242,7 +243,17 @@ uint64_t kiri_ort_model_load(
         OrtStatus* sp_st = api->AddSessionConfigEntry(so, "session.intra_op.allow_spinning", "0");
         if (sp_st) api->ReleaseStatus(sp_st);
     }
-    (void)provider_id;
+    if (provider_id == 1) {
+#if defined(__APPLE__)
+        typedef OrtStatus* (*OrtAppendCoreMLFn)(OrtSessionOptions*, uint32_t);
+        OrtAppendCoreMLFn append_coreml = (OrtAppendCoreMLFn)dlsym(g_ort_dl, "OrtSessionOptionsAppendExecutionProvider_CoreML");
+        if (append_coreml) {
+            // Enable on subgraphs (0x002) + MLProgram (0x010) for Apple Silicon ANE/GPU
+            OrtStatus* cst = append_coreml(so, 0x002u | 0x010u);
+            if (cst) api->ReleaseStatus(cst);
+        }
+#endif
+    }
 
     if (check_status(api, api->CreateSession(env->env, enc_path, so, &m->enc_sess), m->last_error, sizeof(m->last_error)) != 0) goto fail;
     if (check_status(api, api->CreateSession(env->env, dec_path, so, &m->dec_sess), m->last_error, sizeof(m->last_error)) != 0) goto fail;

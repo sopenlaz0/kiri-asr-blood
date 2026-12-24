@@ -332,6 +332,9 @@ fn cmd_benchmark(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.E
         } else if a == "--decoding-method" && i + 1 < args.len() {
             i += 1
             cfg.decoding_method = args[i].clone()
+        } else if a == "--provider" && i + 1 < args.len() {
+            i += 1
+            cfg.provider = args[i].clone()
         } else if !a.starts_with("--") {
             dir = a.clone()
         }
