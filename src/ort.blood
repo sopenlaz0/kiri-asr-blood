@@ -1,0 +1,51 @@
+// Blood FFI bindings to the minimal ONNX Runtime C shim (csrc/ort_shim.c).
+
+pub extern service Ort {
+    fn env_create() -> u64 = "kiri_ort_env_create"
+    fn env_destroy(env_h: u64) = "kiri_ort_env_destroy"
+
+    fn model_load(
+        env_h: u64,
+        enc_path: std.ffi.CStr,
+        dec_path: std.ffi.CStr,
+        join_path: std.ffi.CStr,
+        num_threads: i32,
+        provider_id: i32,
+        disable_spinning: i32
+    ) -> u64 = "kiri_ort_model_load"
+    fn model_destroy(model_h: u64) = "kiri_ort_model_destroy"
+
+    fn model_chunk_frames(model_h: u64) -> i32 = "kiri_ort_model_chunk_frames"
+    fn model_chunk_shift(model_h: u64) -> i32 = "kiri_ort_model_chunk_shift"
+    fn model_enc_out_frames(model_h: u64) -> i32 = "kiri_ort_model_enc_out_frames"
+    fn model_context_size(model_h: u64) -> i32 = "kiri_ort_model_context_size"
+    fn model_vocab_size(model_h: u64) -> i32 = "kiri_ort_model_vocab_size"
+    fn model_joiner_dim(model_h: u64) -> i32 = "kiri_ort_model_joiner_dim"
+
+    fn stream_create(model_h: u64) -> u64 = "kiri_ort_stream_create"
+    fn stream_reset(stream_h: u64) = "kiri_ort_stream_reset"
+    fn stream_destroy(stream_h: u64) = "kiri_ort_stream_destroy"
+
+    fn stream_encode_chunk(
+        stream_h: u64,
+        feats: [f32],
+        mut enc_out: [f32]
+    ) -> i32 = "kiri_ort_stream_encode_chunk"
+
+    fn stream_decode(
+        stream_h: u64,
+        y: [i64],
+        mut dec_out: [f32]
+    ) -> i32 = "kiri_ort_stream_decode"
+
+    fn stream_join(
+        stream_h: u64,
+        enc_frame: [f32],
+        dec_batch: [f32],
+        batch_n: i32,
+        mut logits_out: [f32]
+    ) -> i32 = "kiri_ort_stream_join"
+
+    fn get_peak_rss_kb() -> u64 = "kiri_ort_get_peak_rss_kb"
+    fn get_cpu_time_ns() -> u64 = "kiri_ort_get_cpu_time_ns"
+}

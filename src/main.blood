@@ -1,0 +1,455 @@
+// kiri-asr-blood CLI:
+//   kiri-asr transcribe <input.wav...> [--json] [--model DIR] [--precision fp32|int8]
+//            [--threads N] [--decoding-method greedy_search|modified_beam_search]
+//            [--blank-penalty F] [--segments] [--profile]
+//   kiri-asr stream --stdin --sample-rate 16000 [--model DIR] [--precision fp32|int8]
+//            [--threads N] [--chunk-ms 320] [--json]
+//   kiri-asr benchmark <fixtures_dir> [--model DIR] [--precision fp32|int8]
+//            [--threads N] [--trials 3] [--json]
+
+fn fmt_f64_2(x: f64) -> str {
+    let scaled = std.f64.floor(x * 100.0 + 0.5).to_i64()
+    let neg = scaled < 0
+    let abs_v = if neg { -scaled } else { scaled }
+    let whole = abs_v / 100
+    let frac = abs_v % 100
+    let sign = if neg { "-" } else { "" }
+    if frac < 10 {
+        "$sign$whole.0$frac"
+    } else {
+        "$sign$whole.$frac"
+    }
+}
+
+fn fmt_f64_4(x: f64) -> str {
+    let scaled = std.f64.floor(x * 10000.0 + 0.5).to_i64()
+    let neg = scaled < 0
+    let abs_v = if neg { -scaled } else { scaled }
+    let whole = abs_v / 10000
+    let frac = abs_v % 10000
+    let sign = if neg { "-" } else { "" }
+    let pad = if frac < 10 { "000" } else if frac < 100 { "00" } else if frac < 1000 { "0" } else { "" }
+    "$sign$whole.$pad$frac"
+}
+
+fn default_model_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var("KIRI_ASR_MODEL_DIR") ?? "../models/kiri-asr-small"
+}
+
+fn print_usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Usage:")
+    std.sys.Stdio.eprintln("  kiri-asr transcribe <file.wav...> [--json] [--model DIR] [--precision fp32|int8] [--threads N] [--decoding-method greedy_search|modified_beam_search] [--blank-penalty F] [--segments] [--profile]")
+    std.sys.Stdio.eprintln("  kiri-asr stream --stdin [--sample-rate 16000] [--model DIR] [--precision fp32|int8] [--threads N] [--chunk-ms 320]")
+    std.sys.Stdio.eprintln("  kiri-asr benchmark <fixtures_dir> [--model DIR] [--precision fp32|int8] [--threads N] [--trials 3] [--json]")
+}
+
+fn cmd_transcribe(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, Ort } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let cfg = RecognizerConfig.default_for(default_model_dir())
+    let files = Vec.new<str>()
+    let as_json = false
+    let show_profile = false
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" {
+            as_json = true
+        } else if a == "--segments" {
+            cfg.endpointing = true
+        } else if a == "--profile" {
+            show_profile = true
+        } else if a == "--model" && i + 1 < args.len() {
+            i += 1
+            cfg.model_dir = args[i].clone()
+        } else if a == "--precision" && i + 1 < args.len() {
+            i += 1
+            cfg.precision = args[i].clone()
+        } else if a == "--threads" && i + 1 < args.len() {
+            i += 1
+            cfg.num_threads = std.num.parse_i64(args[i])?.to_i32()
+        } else if a == "--decoding-method" && i + 1 < args.len() {
+            i += 1
+            cfg.decoding_method = args[i].clone()
+        } else if a == "--blank-penalty" && i + 1 < args.len() {
+            i += 1
+            cfg.blank_penalty = std.num.parse_f64(args[i])?.to_f32()
+        } else if a == "--provider" && i + 1 < args.len() {
+            i += 1
+            cfg.provider = args[i].clone()
+        } else if !a.starts_with("--") {
+            files.push(a.clone())
+        }
+        i += 1
+    }
+
+    if files.is_empty() {
+        std.sys.Stdio.eprintln("kiri-asr transcribe: missing input audio file")
+        return 2
+    }
+
+    let rec = Recognizer.new(cfg) catch {
+        AsrError.InitFailed(msg) => { std.sys.Stdio.eprintln("kiri-asr: $msg"); return 2 }
+        AsrError.ModelLoadFailed(msg) => { std.sys.Stdio.eprintln("kiri-asr: $msg"); return 2 }
+        AsrError.InvalidConfig(msg) => { std.sys.Stdio.eprintln("kiri-asr: $msg"); return 2 }
+        AsrError.InferenceFailed(msg) => { std.sys.Stdio.eprintln("kiri-asr: $msg"); return 2 }
+        AsrError.StreamFinished => { return 2 }
+        AsrError.SampleRateMismatch(_, _) => { return 2 }
+        _ => ?
+    }
+    defer { rec.destroy() }
+
+    let status: u8 = 0
+    for fi in 0..files.len() {
+        let f = files[fi]
+        let res = rec.transcribe_file(f) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("kiri-asr: $f: failed to read file")
+                status = 1
+                continue
+            }
+            WavError.InvalidHeader => {
+                std.sys.Stdio.eprintln("kiri-asr: $f: invalid WAV header")
+                status = 1
+                continue
+            }
+            WavError.UnsupportedFormat(fmt, bits) => {
+                std.sys.Stdio.eprintln("kiri-asr: $f: unsupported WAV format=$fmt bits=$bits")
+                status = 1
+                continue
+            }
+            WavError.TruncatedData => {
+                std.sys.Stdio.eprintln("kiri-asr: $f: truncated WAV data")
+                status = 1
+                continue
+            }
+            AsrError.InferenceFailed(msg) => {
+                std.sys.Stdio.eprintln("kiri-asr: $f: $msg")
+                status = 1
+                continue
+            }
+            AsrError.InitFailed(msg) => { std.sys.Stdio.eprintln("kiri-asr: $msg"); status = 1; continue }
+            AsrError.ModelLoadFailed(msg) => { std.sys.Stdio.eprintln("kiri-asr: $msg"); status = 1; continue }
+            AsrError.InvalidConfig(msg) => { std.sys.Stdio.eprintln("kiri-asr: $msg"); status = 1; continue }
+            AsrError.StreamFinished => { status = 1; continue }
+            AsrError.SampleRateMismatch(_, _) => { status = 1; continue }
+        }
+
+        if as_json {
+            let f_esc = json_escape(f)
+            let t_esc = json_escape(res.text)
+            let dur_s = fmt_f64_2(res.duration_s)
+            let el_ms = fmt_f64_2(res.elapsed_s * 1000.0)
+            let rtf_s = fmt_f64_4(res.rtf)
+            let out = "{\"file\":\"$f_esc\",\"text\":\"$t_esc\",\"duration\":$dur_s,\"elapsed_ms\":$el_ms,\"rtf\":$rtf_s"
+            if show_profile {
+                let p = res.profile
+                let r_ms = fmt_f64_2(p.resample_ms)
+                let fb_ms = fmt_f64_2(p.fbank_ms)
+                let e_ms = fmt_f64_2(p.encoder_ms)
+                let d_ms = fmt_f64_2(p.decoder_ms)
+                let j_ms = fmt_f64_2(p.joiner_ms)
+                out.push(",\"profile\":{\"resample_ms\":$r_ms,\"fbank_ms\":$fb_ms,\"encoder_ms\":$e_ms,\"decoder_ms\":$d_ms,\"joiner_ms\":$j_ms,\"enc_calls\":${p.enc_calls},\"dec_calls\":${p.dec_calls},\"join_calls\":${p.join_calls}}")
+            }
+            out.push("}\n")
+            std.sys.Stdio.write_out(out)?
+        } else {
+            if files.len() > 1 {
+                std.sys.Stdio.write_out("$f\t${res.text}\n")?
+            } else {
+                std.sys.Stdio.write_out("${res.text}\n")?
+            }
+            if show_profile {
+                let p = res.profile
+                let rss = Ort.get_peak_rss_kb()
+                std.sys.Stdio.eprintln("profile: elapsed=${fmt_f64_2(res.elapsed_s * 1000.0)}ms rtf=${fmt_f64_4(res.rtf)} resample=${fmt_f64_2(p.resample_ms)}ms fbank=${fmt_f64_2(p.fbank_ms)}ms enc=${fmt_f64_2(p.encoder_ms)}ms dec=${fmt_f64_2(p.decoder_ms)}ms join=${fmt_f64_2(p.joiner_ms)}ms rss_kb=$rss")
+            }
+        }
+    }
+    status
+}
+
+fn cmd_stream(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, Ort } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let cfg = RecognizerConfig.default_for(default_model_dir())
+    let sample_rate: u64 = 16000
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--sample-rate" && i + 1 < args.len() {
+            i += 1
+            sample_rate = std.num.parse_u64(args[i])?
+        } else if a == "--model" && i + 1 < args.len() {
+            i += 1
+            cfg.model_dir = args[i].clone()
+        } else if a == "--precision" && i + 1 < args.len() {
+            i += 1
+            cfg.precision = args[i].clone()
+        } else if a == "--threads" && i + 1 < args.len() {
+            i += 1
+            cfg.num_threads = std.num.parse_i64(args[i])?.to_i32()
+        } else if a == "--decoding-method" && i + 1 < args.len() {
+            i += 1
+            cfg.decoding_method = args[i].clone()
+        }
+        i += 1
+    }
+
+    let rec = Recognizer.new(cfg) catch {
+        AsrError.InitFailed(msg) => { std.sys.Stdio.eprintln("kiri-asr: $msg"); return 2 }
+        AsrError.ModelLoadFailed(msg) => { std.sys.Stdio.eprintln("kiri-asr: $msg"); return 2 }
+        AsrError.InvalidConfig(msg) => { std.sys.Stdio.eprintln("kiri-asr: $msg"); return 2 }
+        AsrError.InferenceFailed(msg) => { std.sys.Stdio.eprintln("kiri-asr: $msg"); return 2 }
+        AsrError.StreamFinished => { return 2 }
+        AsrError.SampleRateMismatch(_, _) => { return 2 }
+        _ => ?
+    }
+    defer { rec.destroy() }
+
+    let s = rec.create_stream() catch {
+        AsrError.InitFailed(msg) => { std.sys.Stdio.eprintln("kiri-asr: $msg"); return 2 }
+        AsrError.ModelLoadFailed(msg) => { std.sys.Stdio.eprintln("kiri-asr: $msg"); return 2 }
+        AsrError.InvalidConfig(msg) => { std.sys.Stdio.eprintln("kiri-asr: $msg"); return 2 }
+        AsrError.InferenceFailed(msg) => { std.sys.Stdio.eprintln("kiri-asr: $msg"); return 2 }
+        AsrError.StreamFinished => { return 2 }
+        AsrError.SampleRateMismatch(_, _) => { return 2 }
+    }
+    defer { s.destroy() }
+
+    let buf = std.bytes.Bytes.with_capacity(16384)
+    let samples = Vec.with_capacity<f32>(8192)
+    let last_text = ""
+
+    while true {
+        buf.clear()
+        let n = std.sys.Stdio.read_in(mut buf)?
+        if n == 0 {
+            break
+        }
+        samples.clear()
+        pcm16_le_to_f32(buf.view_of(), mut samples)
+        let txt = rec.feed(mut s, samples.view_of(), sample_rate) catch {
+            AsrError.InferenceFailed(msg) => { std.sys.Stdio.eprintln("kiri-asr stream: $msg"); return 1 }
+            AsrError.InitFailed(msg) => { std.sys.Stdio.eprintln("kiri-asr stream: $msg"); return 1 }
+            AsrError.ModelLoadFailed(msg) => { std.sys.Stdio.eprintln("kiri-asr stream: $msg"); return 1 }
+            AsrError.InvalidConfig(msg) => { std.sys.Stdio.eprintln("kiri-asr stream: $msg"); return 1 }
+            AsrError.StreamFinished => { return 1 }
+            AsrError.SampleRateMismatch(_, _) => { return 1 }
+        }
+        if txt != last_text {
+            last_text = txt.clone()
+            std.sys.Stdio.write_out("$txt\n")?
+        }
+    }
+
+    let final_txt = rec.finish(mut s) catch {
+        AsrError.InferenceFailed(msg) => { std.sys.Stdio.eprintln("kiri-asr stream: $msg"); return 1 }
+        AsrError.InitFailed(msg) => { std.sys.Stdio.eprintln("kiri-asr stream: $msg"); return 1 }
+        AsrError.ModelLoadFailed(msg) => { std.sys.Stdio.eprintln("kiri-asr stream: $msg"); return 1 }
+        AsrError.InvalidConfig(msg) => { std.sys.Stdio.eprintln("kiri-asr stream: $msg"); return 1 }
+        AsrError.StreamFinished => { return 1 }
+        AsrError.SampleRateMismatch(_, _) => { return 1 }
+    }
+    if final_txt != last_text {
+        std.sys.Stdio.write_out("$final_txt\n")?
+    }
+    0
+}
+
+fn cmd_benchmark(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, Ort } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let cfg = RecognizerConfig.default_for(default_model_dir())
+    let dir = ""
+    let trials: u64 = 3
+    let as_json = false
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" {
+            as_json = true
+        } else if a == "--model" && i + 1 < args.len() {
+            i += 1
+            cfg.model_dir = args[i].clone()
+        } else if a == "--precision" && i + 1 < args.len() {
+            i += 1
+            cfg.precision = args[i].clone()
+        } else if a == "--threads" && i + 1 < args.len() {
+            i += 1
+            cfg.num_threads = std.num.parse_i64(args[i])?.to_i32()
+        } else if a == "--trials" && i + 1 < args.len() {
+            i += 1
+            trials = std.num.parse_u64(args[i])?
+        } else if a == "--decoding-method" && i + 1 < args.len() {
+            i += 1
+            cfg.decoding_method = args[i].clone()
+        } else if !a.starts_with("--") {
+            dir = a.clone()
+        }
+        i += 1
+    }
+
+    if dir.is_empty() {
+        std.sys.Stdio.eprintln("kiri-asr benchmark: missing fixtures directory")
+        return 2
+    }
+
+    let t_load0 = std.perf.now_ns()
+    let rec = Recognizer.new(cfg) catch {
+        AsrError.InitFailed(msg) => { std.sys.Stdio.eprintln("kiri-asr: $msg"); return 2 }
+        AsrError.ModelLoadFailed(msg) => { std.sys.Stdio.eprintln("kiri-asr: $msg"); return 2 }
+        AsrError.InvalidConfig(msg) => { std.sys.Stdio.eprintln("kiri-asr: $msg"); return 2 }
+        AsrError.InferenceFailed(msg) => { std.sys.Stdio.eprintln("kiri-asr: $msg"); return 2 }
+        AsrError.StreamFinished => { return 2 }
+        AsrError.SampleRateMismatch(_, _) => { return 2 }
+        _ => ?
+    }
+    defer { rec.destroy() }
+    let load_ms = (std.perf.now_ns() - t_load0).to_f64() / 1e6
+
+    let entries = std.sys.Fs.list(dir)?
+    let wav_files = Vec.new<str>()
+    for ei in 0..entries.len() {
+        let name = entries[ei].name
+        if name.ends_with(".wav") && !name.starts_with("edge_") {
+            wav_files.push(name.clone())
+        }
+    }
+    wav_files.sort()
+
+    if wav_files.is_empty() {
+        std.sys.Stdio.eprintln("kiri-asr benchmark: no .wav files found in $dir")
+        return 2
+    }
+
+    // Warmup on first wav
+    let first_p = std.path.join(dir, wav_files[0])
+    let _ = rec.transcribe_file(first_p) catch {
+        std.sys.IoError { .. } => { return 1 }
+        WavError.InvalidHeader => { return 1 }
+        WavError.UnsupportedFormat(_, _) => { return 1 }
+        WavError.TruncatedData => { return 1 }
+        AsrError.InferenceFailed(_) => { return 1 }
+        AsrError.InitFailed(_) => { return 1 }
+        AsrError.ModelLoadFailed(_) => { return 1 }
+        AsrError.InvalidConfig(_) => { return 1 }
+        AsrError.StreamFinished => { return 1 }
+        AsrError.SampleRateMismatch(_, _) => { return 1 }
+    }
+
+    let total_audio_s: f64 = 0.0
+    let total_wall_s: f64 = 0.0
+    let total_cpu_ns: u64 = 0
+    let item_jsons = Vec.new<str>()
+
+    for fi in 0..wav_files.len() {
+        let fname = wav_files[fi]
+        let fpath = std.path.join(dir, fname)
+        let wav = decode_wav_file(fpath) catch {
+            std.sys.IoError { .. } => { continue }
+            WavError.InvalidHeader => { continue }
+            WavError.UnsupportedFormat(_, _) => { continue }
+            WavError.TruncatedData => { continue }
+        }
+        let best_ms: f64 = 1e18
+        let sum_ms: f64 = 0.0
+        let last_txt = ""
+        let last_prof = StageProfile { resample_ms: 0.0, fbank_ms: 0.0, encoder_ms: 0.0, decoder_ms: 0.0, joiner_ms: 0.0, enc_calls: 0, dec_calls: 0, join_calls: 0 }
+        let dur_s = wav.samples.len().to_f64() / wav.sample_rate.to_f64()
+
+        for _ in 0..trials {
+            let cpu0 = Ort.get_cpu_time_ns()
+            let r = rec.transcribe_samples(wav.samples.view_of(), wav.sample_rate.to_u64()) catch {
+                AsrError.InferenceFailed(_) => { return 1 }
+                AsrError.InitFailed(_) => { return 1 }
+                AsrError.ModelLoadFailed(_) => { return 1 }
+                AsrError.InvalidConfig(_) => { return 1 }
+                AsrError.StreamFinished => { return 1 }
+                AsrError.SampleRateMismatch(_, _) => { return 1 }
+            }
+            let cpu1 = Ort.get_cpu_time_ns()
+            total_cpu_ns += (cpu1 - cpu0)
+            let ms = r.elapsed_s * 1000.0
+            sum_ms += ms
+            if ms < best_ms {
+                best_ms = ms
+            }
+            last_txt = r.text
+            last_prof = r.profile
+        }
+        let avg_ms = sum_ms / trials.to_f64()
+        let avg_s = avg_ms / 1000.0
+        total_audio_s += dur_s
+        total_wall_s += avg_s
+
+        // Also measure TTFT in 100ms streaming chunks
+        let ttft_ms: f64 = 0.0
+        let st = rec.create_stream() catch {
+            AsrError.InitFailed(_) => { return 1 }
+            AsrError.ModelLoadFailed(_) => { return 1 }
+            AsrError.InvalidConfig(_) => { return 1 }
+            AsrError.InferenceFailed(_) => { return 1 }
+            AsrError.StreamFinished => { return 1 }
+            AsrError.SampleRateMismatch(_, _) => { return 1 }
+        }
+        let step100 = (wav.sample_rate.to_u64() / 10)
+        let ts0 = std.perf.now_ns()
+        let pos: u64 = 0
+        while pos < wav.samples.len() {
+            let end = if pos + step100 < wav.samples.len() { pos + step100 } else { wav.samples.len() }
+            let part = rec.feed(mut st, wav.samples.items.slice(pos, end), wav.sample_rate.to_u64()) catch {
+                AsrError.InferenceFailed(_) => { "" }
+                AsrError.InitFailed(_) => { "" }
+                AsrError.ModelLoadFailed(_) => { "" }
+                AsrError.InvalidConfig(_) => { "" }
+                AsrError.StreamFinished => { "" }
+                AsrError.SampleRateMismatch(_, _) => { "" }
+            }
+            if !part.is_empty() {
+                ttft_ms = (std.perf.now_ns() - ts0).to_f64() / 1e6
+                break
+            }
+            pos = end
+        }
+        st.destroy()
+
+        let f_esc = json_escape(fname)
+        let t_esc = json_escape(last_txt)
+        let row = "{\"file\":\"$f_esc\",\"duration_s\":${fmt_f64_2(dur_s)},\"avg_ms\":${fmt_f64_2(avg_ms)},\"best_ms\":${fmt_f64_2(best_ms)},\"rtf\":${fmt_f64_4(avg_s / dur_s)},\"ttft_ms\":${fmt_f64_2(ttft_ms)},\"resample_ms\":${fmt_f64_2(last_prof.resample_ms)},\"fbank_ms\":${fmt_f64_2(last_prof.fbank_ms)},\"encoder_ms\":${fmt_f64_2(last_prof.encoder_ms)},\"decoder_ms\":${fmt_f64_2(last_prof.decoder_ms)},\"joiner_ms\":${fmt_f64_2(last_prof.joiner_ms)},\"text\":\"$t_esc\"}"
+        item_jsons.push(move row)
+
+        if !as_json {
+            std.sys.Stdio.write_out("$fname\tdur=${fmt_f64_2(dur_s)}s\tavg=${fmt_f64_2(avg_ms)}ms\trtf=${fmt_f64_4(avg_s / dur_s)}\tttft=${fmt_f64_2(ttft_ms)}ms\n")?
+        }
+    }
+
+    let rss_kb = Ort.get_peak_rss_kb()
+    let overall_rtf = if total_audio_s > 0.0 { total_wall_s / total_audio_s } else { 0.0 }
+    let x_rt = if total_wall_s > 0.0 { total_audio_s / total_wall_s } else { 0.0 }
+    let cpu_s = (total_cpu_ns.to_f64() / 1e9) / trials.to_f64()
+    let cpu_pct = if total_wall_s > 0.0 { 100.0 * cpu_s / total_wall_s } else { 0.0 }
+
+    if as_json {
+        let joined = std.text.join(item_jsons, ",")
+        std.sys.Stdio.write_out("{\"load_ms\":${fmt_f64_2(load_ms)},\"total_audio_s\":${fmt_f64_2(total_audio_s)},\"total_wall_s\":${fmt_f64_4(total_wall_s)},\"overall_rtf\":${fmt_f64_4(overall_rtf)},\"audio_s_per_wall_s\":${fmt_f64_2(x_rt)},\"cpu_utilization_pct\":${fmt_f64_2(cpu_pct)},\"peak_rss_mb\":${fmt_f64_2(rss_kb.to_f64() / 1024.0)},\"items\":[$joined]}\n")?
+    } else {
+        std.sys.Stdio.write_out("TOTAL: load=${fmt_f64_2(load_ms)}ms audio=${fmt_f64_2(total_audio_s)}s wall=${fmt_f64_4(total_wall_s)}s rtf=${fmt_f64_4(overall_rtf)} (${fmt_f64_2(x_rt)}x RT) cpu=${fmt_f64_2(cpu_pct)}% rss=${fmt_f64_2(rss_kb.to_f64() / 1024.0)}MB\n")?
+    }
+    0
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    provide { std.sys.Host, Ort } {
+        let args = std.os.args()
+        if args.is_empty() {
+            print_usage()
+            return 2
+        }
+        let cmd = args[0]
+        if cmd == "transcribe" {
+            cmd_transcribe(args.view_of())?
+        } else if cmd == "stream" {
+            cmd_stream(args.view_of())?
+        } else if cmd == "benchmark" {
+            cmd_benchmark(args.view_of())?
+        } else {
+            print_usage()
+            2
+        }
+    }
+}

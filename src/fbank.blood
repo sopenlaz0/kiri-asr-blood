@@ -1,0 +1,303 @@
+// Pure Blood streaming 80-bin Kaldi-compatible log-mel filterbank.
+// Exact recipe matching kiri-asr: 16 kHz, 25 ms (400-sample) Povey window, 10 ms (160-sample) shift,
+// DC removal, 0.97 pre-emphasis, 512-point radix-2 FFT, power spectrum, 80 triangular mel filters
+// (20 Hz - 7600 Hz), natural log, Kaldi snip_edges=false reflection padding.
+//
+// Optimizations:
+// - Precomputed Povey window, FFT bit-reversal table, and radix-2 twiddle factors.
+// - Sparse mel filterbank representation (only ~6-15 non-zero FFT bins per mel filter vs 256).
+// - Reusable per-frame FFT scratch buffers (zero heap allocation inside frame loop).
+
+pub const SAMPLE_RATE: u64 = 16000
+pub const WIN_LEN: u64 = 400
+pub const SHIFT_LEN: u64 = 160
+pub const NFFT: u64 = 512
+pub const HALF_FFT: u64 = 256
+pub const NUM_MEL: u64 = 80
+const PREEMPH: f32 = 0.97
+const LOG_EPS: f32 = 1.1920929e-7
+
+fn hz_to_mel(f: f64) -> f64 {
+    1127.0 * std.f64.ln(1.0 + f / 700.0)
+}
+
+pub struct FbankTables {
+    pub window: Vec<f32>      // [400]
+    pub bit_rev: Vec<u64>     // [512]
+    pub tw_re: Vec<f32>       // [256] cos(-2*pi*k/512)
+    pub tw_im: Vec<f32>       // [256] sin(-2*pi*k/512)
+    // Sparse mel filterbank: for mel m in 0..80, weights live in mel_w[mel_off[m]..mel_off[m+1]]
+    // starting at FFT bin mel_start[m].
+    pub mel_start: Vec<u64>   // [80]
+    pub mel_off: Vec<u64>     // [81]
+    pub mel_w: Vec<f32>       // compact non-zero weights
+}
+
+pub fn FbankTables.new() -> FbankTables {
+    // 1. Povey window: (0.5 - 0.5*cos(2*pi*i/(WIN-1)))^0.85
+    let win = Vec.with_capacity<f32>(WIN_LEN)
+    let denom = (WIN_LEN - 1).to_f64()
+    for i in 0..WIN_LEN {
+        let hann = 0.5 - 0.5 * std.f64.cos(2.0 * std.f64.PI * i.to_f64() / denom)
+        let p = if hann <= 0.0 { 0.0 } else { std.f64.pow(hann, 0.85) }
+        win.push(p.to_f32())
+    }
+
+    // 2. 512-point radix-2 bit-reversal table (9 bits)
+    let bit_rev = Vec.with_capacity<u64>(NFFT)
+    for i in 0..NFFT {
+        let x = i
+        let r: u64 = 0
+        for _ in 0..9 {
+            r = (r << 1) | (x & 1)
+            x = x >> 1
+        }
+        bit_rev.push(r)
+    }
+
+    // 3. Twiddle factors for N=512
+    let tw_re = Vec.with_capacity<f32>(HALF_FFT)
+    let tw_im = Vec.with_capacity<f32>(HALF_FFT)
+    let nfft_f = NFFT.to_f64()
+    for k in 0..HALF_FFT {
+        let angle = -2.0 * std.f64.PI * k.to_f64() / nfft_f
+        tw_re.push(std.f64.cos(angle).to_f32())
+        tw_im.push(std.f64.sin(angle).to_f32())
+    }
+
+    // 4. Sparse 80-bin triangular mel filterbank (20 Hz .. 7600 Hz)
+    let low = hz_to_mel(20.0)
+    let high = hz_to_mel((SAMPLE_RATE / 2 - 400).to_f64())
+    let delta = (high - low) / (NUM_MEL + 1).to_f64()
+    let bin_hz = SAMPLE_RATE.to_f64() / nfft_f
+
+    let mel_start = Vec.with_capacity<u64>(NUM_MEL)
+    let mel_off = Vec.with_capacity<u64>(NUM_MEL + 1)
+    let mel_w = Vec.with_capacity<f32>(1024)
+    mel_off.push(0)
+
+    for m in 0..NUM_MEL {
+        let left = low + m.to_f64() * delta
+        let centre = left + delta
+        let right = left + 2.0 * delta
+
+        let first_bin: u64 = HALF_FFT
+        let last_bin: u64 = 0
+        let has_any = false
+
+        for b in 0..HALF_FFT {
+            let mf = hz_to_mel(b.to_f64() * bin_hz)
+            if mf > left && mf < right {
+                if !has_any {
+                    first_bin = b
+                    has_any = true
+                }
+                last_bin = b
+            }
+        }
+
+        if has_any {
+            mel_start.push(first_bin)
+            for b in first_bin..=last_bin {
+                let mf = hz_to_mel(b.to_f64() * bin_hz)
+                let w: f64 = if mf <= left || mf >= right {
+                    0.0
+                } else if mf <= centre {
+                    (mf - left) / (centre - left)
+                } else {
+                    (right - mf) / (right - centre)
+                }
+                mel_w.push(w.to_f32())
+            }
+        } else {
+            mel_start.push(0)
+        }
+        mel_off.push(mel_w.len())
+    }
+
+    FbankTables {
+        window: move win
+        bit_rev: move bit_rev
+        tw_re: move tw_re
+        tw_im: move tw_im
+        mel_start: move mel_start
+        mel_off: move mel_off
+        mel_w: move mel_w
+    }
+}
+
+fn reflect_idx(idx: i64, n: i64) -> u64 {
+    let i = idx
+    if i < 0 {
+        i = -i - 1
+    }
+    if i >= n {
+        i = 2 * n - 1 - i
+    }
+    if i < 0 {
+        0
+    } else if i >= n {
+        (n - 1).to_u64()
+    } else {
+        i.to_u64()
+    }
+}
+
+pub struct OnlineFbank {
+    priv samples: Vec<f32>
+    priv done_frames: u64
+    // Preallocated scratch buffers for zero-alloc per-frame FFT
+    priv frame_buf: Vec<f32> // [400]
+    priv fft_re: Vec<f32>    // [512]
+    priv fft_im: Vec<f32>    // [512]
+    priv power: Vec<f32>     // [256]
+}
+
+pub fn OnlineFbank.new() -> OnlineFbank {
+    OnlineFbank {
+        samples: Vec.with_capacity<f32>(16000)
+        done_frames: 0
+        frame_buf: Vec.filled<f32>(WIN_LEN, 0.0)
+        fft_re: Vec.filled<f32>(NFFT, 0.0)
+        fft_im: Vec.filled<f32>(NFFT, 0.0)
+        power: Vec.filled<f32>(HALF_FFT, 0.0)
+    }
+}
+
+pub fn OnlineFbank.reset(mut me: OnlineFbank) {
+    me.samples.clear()
+    me.done_frames = 0
+}
+
+fn OnlineFbank.compute_frame(mut me: OnlineFbank, tables: FbankTables, frame_idx: u64, mut out_feats: Vec<f32>) {
+    let n = me.samples.len().to_i64()
+    let start = (frame_idx * SHIFT_LEN).to_i64() + (SHIFT_LEN / 2).to_i64() - (WIN_LEN / 2).to_i64()
+
+    // 1. Gather 400 samples with reflection at edges & compute mean for DC removal
+    let sum: f32 = 0.0
+    if start >= 0 && start + WIN_LEN.to_i64() <= n {
+        let base = start.to_u64()
+        for i in 0..WIN_LEN {
+            let s = me.samples[base + i]
+            me.frame_buf[i] = s
+            sum += s
+        }
+    } else {
+        for i in 0..WIN_LEN {
+            let idx = reflect_idx(start + i.to_i64(), n)
+            let s = me.samples[idx]
+            me.frame_buf[i] = s
+            sum += s
+        }
+    }
+    let mean = sum / WIN_LEN.to_f32()
+
+    // 2. DC removal + pre-emphasis (0.97) + Povey window + bit-reversed FFT load
+    // Clear padded tail [400..512] in bit-reversed order
+    for i in WIN_LEN..NFFT {
+        let br = tables.bit_rev[i]
+        me.fft_re[br] = 0.0
+        me.fft_im[br] = 0.0
+    }
+
+    let prev = me.frame_buf[0] - mean
+    let y0 = prev * (1.0 - PREEMPH) * tables.window[0]
+    let br0 = tables.bit_rev[0]
+    me.fft_re[br0] = y0
+    me.fft_im[br0] = 0.0
+
+    for i in 1..WIN_LEN {
+        let cur = me.frame_buf[i] - mean
+        let pe = cur - PREEMPH * prev
+        prev = cur
+        let br = tables.bit_rev[i]
+        me.fft_re[br] = pe * tables.window[i]
+        me.fft_im[br] = 0.0
+    }
+
+    // 3. In-place 512-point radix-2 Cooley-Tukey FFT
+    let len: u64 = 2
+    while len <= NFFT {
+        let half = len / 2
+        let step = NFFT / len
+        let i: u64 = 0
+        while i < NFFT {
+            let k: u64 = 0
+            for j in 0..half {
+                let wr = tables.tw_re[k]
+                let wi = tables.tw_im[k]
+                let idx1 = i + j
+                let idx2 = idx1 + half
+                let tr = me.fft_re[idx2] * wr - me.fft_im[idx2] * wi
+                let ti = me.fft_re[idx2] * wi + me.fft_im[idx2] * wr
+                let ur = me.fft_re[idx1]
+                let ui = me.fft_im[idx1]
+                me.fft_re[idx1] = ur + tr
+                me.fft_im[idx1] = ui + ti
+                me.fft_re[idx2] = ur - tr
+                me.fft_im[idx2] = ui - ti
+                k += step
+            }
+            i += len
+        }
+        len = len * 2
+    }
+
+    // 4. Power spectrum for bins [0..256)
+    for b in 0..HALF_FFT {
+        let re = me.fft_re[b]
+        let im = me.fft_im[b]
+        me.power[b] = re * re + im * im
+    }
+
+    // 5. Sparse mel filterbank projection + natural log
+    for m in 0..NUM_MEL {
+        let b0 = tables.mel_start[m]
+        let w0 = tables.mel_off[m]
+        let w1 = tables.mel_off[m + 1]
+        let energy: f32 = 0.0
+        let b = b0
+        for wi in w0..w1 {
+            energy += me.power[b] * tables.mel_w[wi]
+            b += 1
+        }
+        let clamped = if energy < LOG_EPS { LOG_EPS } else { energy }
+        out_feats.push(std.f64.ln(clamped.to_f64()).to_f32())
+    }
+}
+
+fn OnlineFbank.compute_upto(mut me: OnlineFbank, tables: FbankTables, upto: u64, mut out_feats: Vec<f32>) {
+    if upto <= me.done_frames {
+        return
+    }
+    let n_new = upto - me.done_frames
+    out_feats.reserve(n_new * NUM_MEL)
+    for f in me.done_frames..upto {
+        me.compute_frame(tables, f, mut out_feats)
+    }
+    me.done_frames = upto
+}
+
+pub fn OnlineFbank.feed(mut me: OnlineFbank, tables: FbankTables, samples: [f32], mut out_feats: Vec<f32>) {
+    me.samples.reserve(samples.len())
+    for i in 0..samples.len() {
+        me.samples.push(samples[i])
+    }
+    let need = SHIFT_LEN / 2 + WIN_LEN / 2
+    if me.samples.len() >= need {
+        let ready = (me.samples.len() - need) / SHIFT_LEN + 1
+        if ready > me.done_frames {
+            me.compute_upto(tables, ready, mut out_feats)
+        }
+    }
+}
+
+pub fn OnlineFbank.flush(mut me: OnlineFbank, tables: FbankTables, mut out_feats: Vec<f32>) {
+    if me.samples.is_empty() {
+        return
+    }
+    let total = (me.samples.len() + SHIFT_LEN / 2) / SHIFT_LEN
+    if total > me.done_frames {
+        me.compute_upto(tables, total, mut out_feats)
+    }
+}

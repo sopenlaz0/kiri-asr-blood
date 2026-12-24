@@ -1,0 +1,7 @@
+.blood/
+kiri-asr
+third_party/
+models/
+*.o
+*.so
+*.dylib

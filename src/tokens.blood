@@ -1,0 +1,77 @@
+// Pure Blood tokens.txt loader and Unicode-safe Khmer/English SentencePiece decoder.
+
+pub struct Vocab {
+    pub pieces: Vec<str>
+}
+
+pub fn Vocab.load(path: str) -> Vocab needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let text = std.sys.Fs.read_text(path)?
+    Vocab.parse(text)?
+}
+
+pub fn Vocab.parse(text: str) -> Vocab fails { std.Malformed, std.Overflow } {
+    let lines = text.lines()
+    let max_id: u64 = 0
+    let pairs_id = Vec.with_capacity<u64>(lines.len())
+    let pairs_piece = Vec.with_capacity<str>(lines.len())
+
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.is_empty() {
+            continue
+        }
+        // Split at last ASCII space ' ' (0x20)
+        let bytes: [u8] = line
+        let split_at: u64 = 0
+        let found = false
+        let k = bytes.len()
+        while k > 0 {
+            k -= 1
+            if bytes[k] == 32 {
+                split_at = k
+                found = true
+                break
+            }
+        }
+        if !found {
+            continue
+        }
+        let piece = line[0..split_at].clone()
+        let id_str = line[(split_at + 1)..bytes.len()].trim()
+        let id = std.num.parse_u64(id_str)?
+        if id > max_id {
+            max_id = id
+        }
+        pairs_id.push(id)
+        pairs_piece.push(move piece)
+    }
+
+    let pieces = Vec.filled<str>(max_id + 1, "")
+    for i in 0..pairs_id.len() {
+        pieces[pairs_id[i]] = pairs_piece[i].clone()
+    }
+    Vocab { pieces: move pieces }
+}
+
+pub fn Vocab.decode(me: Vocab, token_ids: [i64], skip_prefix: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(token_ids.len() * 4)
+    for i in skip_prefix..token_ids.len() {
+        let tid = token_ids[i]
+        if tid >= 0 && tid.to_u64() < me.pieces.len() {
+            let p: [u8] = me.pieces[tid.to_u64()]
+            // Replace UTF-8 SentencePiece word-boundary "▁" (0xE2 0x96 0x81) with ASCII space 0x20
+            let j: u64 = 0
+            while j < p.len() {
+                if j + 2 < p.len() && p[j] == 226 && p[j + 1] == 150 && p[j + 2] == 129 {
+                    out.push_byte(32)
+                    j += 3
+                } else {
+                    out.push_byte(p[j])
+                    j += 1
+                }
+            }
+        }
+    }
+    let raw = out.to_str() catch { std.Malformed { .. } => "" }
+    raw.trim()
+}
