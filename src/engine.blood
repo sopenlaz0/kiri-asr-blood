@@ -931,6 +931,10 @@ pub fn Recognizer.transcribe_batch_audio(mut me: Recognizer, items: [WavAudio], 
 // Runs K independent streams across W POSIX threads sharing a single loaded OrtSession
 // (zero model duplication, exact N=1 numerical parity, longest-first work stealing).
 pub fn Recognizer.transcribe_parallel_audio(mut me: Recognizer, items: [WavAudio], num_workers: i32) -> Vec<TranscribeResult> needs { Ort } fails { AsrError } {
+    me.transcribe_parallel_batched_audio(items, num_workers, 1)?
+}
+
+pub fn Recognizer.transcribe_parallel_batched_audio(mut me: Recognizer, items: [WavAudio], num_workers: i32, batch_size: i32) -> Vec<TranscribeResult> needs { Ort } fails { AsrError } {
     let n_items = items.len()
     let results = Vec.with_capacity<TranscribeResult>(n_items)
     if n_items == 0 {
@@ -1008,9 +1012,10 @@ pub fn Recognizer.transcribe_parallel_audio(mut me: Recognizer, items: [WavAudio
 
     let all_enc_out = Vec.filled<f32>(if total_out_elems > 0 { total_out_elems } else { 1 }, 0.0)
     let t_enc0 = std.perf.now_ns()
-    let rc = Ort.parallel_encode_streams(
+    let rc = Ort.parallel_encode_batched(
         me.model_h,
         num_workers,
+        batch_size,
         all_feats.view_of(),
         feat_offsets.view_of(),
         all_nframes.view_of(),

@@ -801,12 +801,13 @@ void kiri_ort_batch_destroy(uint64_t batch_h) {
     free(bt);
 }
 
-int32_t kiri_ort_batch_encode_chunk(
+static int32_t batch_encode_chunk_with_sess(
     uint64_t batch_h,
+    OrtSession* sess,
     const float* feats, size_t feats_len,
     float* enc_out, size_t enc_out_len
 ) {
-    if (!batch_h || !feats || !enc_out) return -1;
+    if (!batch_h || !sess || !feats || !enc_out) return -1;
     KiriOrtBatch* bt = (KiriOrtBatch*)(uintptr_t)batch_h;
     KiriOrtModel* m = bt->model;
     const OrtApi* api = m->env->api;
@@ -831,7 +832,7 @@ int32_t kiri_ort_batch_encode_chunk(
     }
 
     OrtStatus* st = api->Run(
-        m->enc_sess, NULL,
+        sess, NULL,
         m->enc_in_names, inputs, m->num_states + 1,
         m->enc_out_names, m->num_states + 1, outputs
     );
@@ -840,6 +841,16 @@ int32_t kiri_ort_batch_encode_chunk(
     bt->active_bank = nxt;
     memcpy(enc_out, bt->enc_out_buf, expected_out * sizeof(float));
     return m->enc_out_frames;
+}
+
+int32_t kiri_ort_batch_encode_chunk(
+    uint64_t batch_h,
+    const float* feats, size_t feats_len,
+    float* enc_out, size_t enc_out_len
+) {
+    if (!batch_h) return -1;
+    KiriOrtBatch* bt = (KiriOrtBatch*)(uintptr_t)batch_h;
+    return batch_encode_chunk_with_sess(batch_h, bt->model->enc_sess, feats, feats_len, enc_out, enc_out_len);
 }
 
 int32_t kiri_ort_stream_decode(
@@ -1090,6 +1101,178 @@ int32_t kiri_ort_parallel_encode_streams(
         wargs[i].ctx = &ctx;
         wargs[i].worker_id = i;
         if (pthread_create(&threads[i], NULL, parallel_encode_worker, &wargs[i]) == 0) {
+            spawned++;
+        }
+    }
+    for (int32_t i = 0; i < spawned; i++) {
+        pthread_join(threads[i], NULL);
+    }
+    return ctx.error_code;
+}
+
+typedef struct {
+    ParallelEncodeCtx* ctx;
+    int32_t worker_id;
+    int32_t batch_size;
+} ParallelBatchedWorkerArg;
+
+static void* parallel_batched_encode_worker(void* arg) {
+    ParallelBatchedWorkerArg* wa = (ParallelBatchedWorkerArg*)arg;
+    ParallelEncodeCtx* ctx = wa->ctx;
+    int32_t wid = wa->worker_id;
+    int32_t B = wa->batch_size;
+    KiriOrtModel* m = (KiriOrtModel*)(uintptr_t)ctx->model_h;
+    if (wid > 0 && wid < 64 && m->enc_pool[wid] == NULL) {
+        m->enc_pool[wid] = create_extra_enc_session(m);
+    }
+    OrtSession* sess = (wid >= 0 && wid < 64 && m->enc_pool[wid]) ? m->enc_pool[wid] : m->enc_sess;
+    uint64_t bh = kiri_ort_batch_create(ctx->model_h, B);
+    if (!bh) {
+        __atomic_store_n(&ctx->error_code, -10, __ATOMIC_RELAXED);
+        return NULL;
+    }
+    size_t cf = (size_t)m->chunk_frames;
+    size_t cs = (size_t)m->chunk_shift;
+    size_t chunk_in_elems = cf * 80;
+    size_t chunk_out_elems = (size_t)m->enc_out_frames * (size_t)m->joiner_dim;
+    float* bx = (float*)calloc((size_t)B * chunk_in_elems, sizeof(float));
+    float* bo = (float*)calloc((size_t)B * chunk_out_elems, sizeof(float));
+    if (!bx || !bo) {
+        free(bx); free(bo); kiri_ort_batch_destroy(bh);
+        __atomic_store_n(&ctx->error_code, -11, __ATOMIC_RELAXED);
+        return NULL;
+    }
+
+    int64_t slot_stream[KIRI_MAX_BATCH];
+    size_t slot_head[KIRI_MAX_BATCH];
+    size_t slot_chunk[KIRI_MAX_BATCH];
+    int32_t active = 0;
+
+    for (int32_t s = 0; s < B; s++) {
+        slot_stream[s] = -1;
+        slot_head[s] = 0;
+        slot_chunk[s] = 0;
+        while (1) {
+            size_t idx = __atomic_fetch_add(&ctx->next_stream, 1, __ATOMIC_RELAXED);
+            if (idx >= ctx->n_streams) break;
+            if ((size_t)ctx->n_frames[idx] >= cf) {
+                slot_stream[s] = (int64_t)idx;
+                active++;
+                break;
+            }
+        }
+    }
+
+    while (active > 0 && __atomic_load_n(&ctx->error_code, __ATOMIC_RELAXED) == 0) {
+        for (int32_t s = 0; s < B; s++) {
+            float* dst = bx + (size_t)s * chunk_in_elems;
+            if (slot_stream[s] >= 0) {
+                size_t idx = (size_t)slot_stream[s];
+                const float* src = ctx->all_feats + ctx->feat_offsets[idx] + slot_head[s] * 80;
+                memcpy(dst, src, chunk_in_elems * sizeof(float));
+            } else {
+                memset(dst, 0, chunk_in_elems * sizeof(float));
+            }
+        }
+        int32_t rc = batch_encode_chunk_with_sess(
+            bh, sess,
+            bx, (size_t)B * chunk_in_elems,
+            bo, (size_t)B * chunk_out_elems
+        );
+        if (rc < 0) {
+            __atomic_store_n(&ctx->error_code, rc, __ATOMIC_RELAXED);
+            break;
+        }
+        for (int32_t s = 0; s < B; s++) {
+            if (slot_stream[s] < 0) continue;
+            size_t idx = (size_t)slot_stream[s];
+            float* obase = ctx->all_enc_out + ctx->out_offsets[idx] + slot_chunk[s] * chunk_out_elems;
+            memcpy(obase, bo + (size_t)s * chunk_out_elems, chunk_out_elems * sizeof(float));
+            slot_head[s] += cs;
+            slot_chunk[s]++;
+            if (slot_head[s] + cf > (size_t)ctx->n_frames[idx]) {
+                slot_stream[s] = -1;
+                slot_head[s] = 0;
+                slot_chunk[s] = 0;
+                while (1) {
+                    size_t nidx = __atomic_fetch_add(&ctx->next_stream, 1, __ATOMIC_RELAXED);
+                    if (nidx >= ctx->n_streams) {
+                        active--;
+                        break;
+                    }
+                    if ((size_t)ctx->n_frames[nidx] >= cf) {
+                        slot_stream[s] = (int64_t)nidx;
+                        kiri_ort_batch_reset_slot(bh, s);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    free(bx);
+    free(bo);
+    kiri_ort_batch_destroy(bh);
+    return NULL;
+}
+
+int32_t kiri_ort_parallel_encode_batched(
+    uint64_t model_h,
+    int32_t num_workers,
+    int32_t batch_size,
+    const float* all_feats, size_t all_feats_len,
+    const uint64_t* feat_offsets, size_t n_streams,
+    const uint64_t* n_frames, size_t n_frames_len,
+    float* all_enc_out, size_t all_enc_out_len,
+    const uint64_t* out_offsets, size_t out_offsets_len
+) {
+    if (batch_size <= 1) {
+        return kiri_ort_parallel_encode_streams(
+            model_h, num_workers,
+            all_feats, all_feats_len, feat_offsets, n_streams,
+            n_frames, n_frames_len, all_enc_out, all_enc_out_len, out_offsets, out_offsets_len
+        );
+    }
+    (void)all_feats_len;
+    (void)all_enc_out_len;
+    if (!model_h || !all_feats || !feat_offsets || !n_frames || !all_enc_out || !out_offsets) return -1;
+    if (n_streams == 0) return 0;
+    if (n_frames_len < n_streams || out_offsets_len < n_streams) return -2;
+    if (batch_size > KIRI_MAX_BATCH) batch_size = KIRI_MAX_BATCH;
+
+    KiriOrtModel* m = (KiriOrtModel*)(uintptr_t)model_h;
+    int32_t w = num_workers > 0 ? num_workers : kiri_ort_num_cpus();
+    if (w > 64) w = 64;
+    if ((size_t)w > n_streams) w = (int32_t)n_streams;
+    if (w > m->enc_pool_size) m->enc_pool_size = w;
+
+    ParallelEncodeCtx ctx;
+    ctx.model_h = model_h;
+    ctx.all_feats = all_feats;
+    ctx.feat_offsets = feat_offsets;
+    ctx.n_frames = n_frames;
+    ctx.all_enc_out = all_enc_out;
+    ctx.out_offsets = out_offsets;
+    ctx.n_streams = n_streams;
+    ctx.next_stream = 0;
+    ctx.error_code = 0;
+
+    ParallelBatchedWorkerArg wargs[64];
+    if (w <= 1) {
+        wargs[0].ctx = &ctx;
+        wargs[0].worker_id = 0;
+        wargs[0].batch_size = batch_size;
+        parallel_batched_encode_worker(&wargs[0]);
+        return ctx.error_code;
+    }
+
+    pthread_t threads[64];
+    int32_t spawned = 0;
+    for (int32_t i = 0; i < w; i++) {
+        wargs[i].ctx = &ctx;
+        wargs[i].worker_id = i;
+        wargs[i].batch_size = batch_size;
+        if (pthread_create(&threads[i], NULL, parallel_batched_encode_worker, &wargs[i]) == 0) {
             spawned++;
         }
     }

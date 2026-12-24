@@ -70,4 +70,15 @@ pub extern service Ort {
         mut all_enc_out: [f32],
         out_offsets: [u64]
     ) -> i32 = "kiri_ort_parallel_encode_streams"
+
+    fn parallel_encode_batched(
+        model_h: u64,
+        num_workers: i32,
+        batch_size: i32,
+        all_feats: [f32],
+        feat_offsets: [u64],
+        n_frames: [u64],
+        mut all_enc_out: [f32],
+        out_offsets: [u64]
+    ) -> i32 = "kiri_ort_parallel_encode_batched"
 }

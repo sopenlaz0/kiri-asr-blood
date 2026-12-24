@@ -74,6 +74,39 @@
       "audio_s_per_wall_s": 165.86,
       "cpu_utilization_pct": 577.41,
       "peak_rss_mb": 724.66
+    },
+    "corpus_8x_w8_b1": {
+      "workers": 8,
+      "batch_size": 1,
+      "load_ms": 170.2,
+      "total_audio_s": 1191.52,
+      "total_wall_s": 6.9186,
+      "overall_rtf": 0.0058,
+      "audio_s_per_wall_s": 172.22,
+      "cpu_utilization_pct": 561.22,
+      "peak_rss_mb": 772.69
+    },
+    "corpus_8x_w8_b4": {
+      "workers": 8,
+      "batch_size": 4,
+      "load_ms": 207.21,
+      "total_audio_s": 1191.52,
+      "total_wall_s": 5.8488,
+      "overall_rtf": 0.0049,
+      "audio_s_per_wall_s": 203.72,
+      "cpu_utilization_pct": 583.32,
+      "peak_rss_mb": 1004.33
+    },
+    "corpus_8x_w10_b4": {
+      "workers": 10,
+      "batch_size": 4,
+      "load_ms": 198.02,
+      "total_audio_s": 1191.52,
+      "total_wall_s": 5.7607,
+      "overall_rtf": 0.0048,
+      "audio_s_per_wall_s": 206.83,
+      "cpu_utilization_pct": 598.81,
+      "peak_rss_mb": 1179.25
     }
   }
 }

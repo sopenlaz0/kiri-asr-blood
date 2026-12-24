@@ -119,7 +119,7 @@ fn cmd_transcribe(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.
     }
     defer { rec.destroy() }
 
-    if workers > 1 && batch_size <= 1 && files.len() > 1 {
+    if workers > 1 && files.len() > 1 {
         let wavs = Vec.with_capacity<WavAudio>(files.len())
         let ok_files = Vec.with_capacity<str>(files.len())
         let status: u8 = 0
@@ -134,7 +134,7 @@ fn cmd_transcribe(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.
             wavs.push(move w)
             ok_files.push(f.clone())
         }
-        let par_res = rec.transcribe_parallel_audio(wavs.view_of(), workers) catch {
+        let par_res = rec.transcribe_parallel_batched_audio(wavs.view_of(), workers, batch_size.to_i32()) catch {
             AsrError.InferenceFailed(msg) => { std.sys.Stdio.eprintln("kiri-asr: $msg"); return 1 }
             AsrError.InitFailed(msg) => { std.sys.Stdio.eprintln("kiri-asr: $msg"); return 1 }
             AsrError.ModelLoadFailed(msg) => { std.sys.Stdio.eprintln("kiri-asr: $msg"); return 1 }
@@ -448,8 +448,8 @@ fn cmd_benchmark(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.E
         return 2
     }
 
-    // Shared-session multi-threaded parallel benchmark mode (--workers N > 1)
-    if workers > 1 && batch_size <= 1 {
+    // Multi-threaded parallel benchmark mode (--workers N > 1, with optional --batch B)
+    if workers > 1 {
         let wavs = Vec.with_capacity<WavAudio>(wav_files.len())
         let total_audio_s: f64 = 0.0
         for fi in 0..wav_files.len() {
@@ -465,7 +465,7 @@ fn cmd_benchmark(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.E
         }
 
         // Warmup pass
-        let _ = rec.transcribe_parallel_audio(wavs.view_of(), workers) catch {
+        let _ = rec.transcribe_parallel_batched_audio(wavs.view_of(), workers, batch_size.to_i32()) catch {
             AsrError.InferenceFailed(msg) => { std.sys.Stdio.eprintln("kiri-asr: $msg"); return 1 }
             AsrError.InitFailed(msg) => { std.sys.Stdio.eprintln("kiri-asr: $msg"); return 1 }
             AsrError.ModelLoadFailed(_) => { return 1 }
@@ -480,7 +480,7 @@ fn cmd_benchmark(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.E
         for _ in 0..trials {
             let cpu0 = Ort.get_cpu_time_ns()
             let t0 = std.perf.now_ns()
-            let res = rec.transcribe_parallel_audio(wavs.view_of(), workers) catch {
+            let res = rec.transcribe_parallel_batched_audio(wavs.view_of(), workers, batch_size.to_i32()) catch {
                 AsrError.InferenceFailed(msg) => { std.sys.Stdio.eprintln("kiri-asr: $msg"); return 1 }
                 AsrError.InitFailed(msg) => { std.sys.Stdio.eprintln("kiri-asr: $msg"); return 1 }
                 AsrError.ModelLoadFailed(_) => { return 1 }
@@ -512,9 +512,9 @@ fn cmd_benchmark(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.E
         }
         if as_json {
             let joined = std.text.join(item_jsons, ",")
-            std.sys.Stdio.write_out("{\"load_ms\":${fmt_f64_2(load_ms)},\"workers\":$workers,\"batch_size\":1,\"total_audio_s\":${fmt_f64_2(total_audio_s)},\"total_wall_s\":${fmt_f64_4(avg_wall_s)},\"overall_rtf\":${fmt_f64_4(overall_rtf)},\"audio_s_per_wall_s\":${fmt_f64_2(x_rt)},\"cpu_utilization_pct\":${fmt_f64_2(cpu_pct)},\"peak_rss_mb\":${fmt_f64_2(rss_kb.to_f64() / 1024.0)},\"items\":[$joined]}\n")?
+            std.sys.Stdio.write_out("{\"load_ms\":${fmt_f64_2(load_ms)},\"workers\":$workers,\"batch_size\":$batch_size,\"total_audio_s\":${fmt_f64_2(total_audio_s)},\"total_wall_s\":${fmt_f64_4(avg_wall_s)},\"overall_rtf\":${fmt_f64_4(overall_rtf)},\"audio_s_per_wall_s\":${fmt_f64_2(x_rt)},\"cpu_utilization_pct\":${fmt_f64_2(cpu_pct)},\"peak_rss_mb\":${fmt_f64_2(rss_kb.to_f64() / 1024.0)},\"items\":[$joined]}\n")?
         } else {
-            std.sys.Stdio.write_out("PARALLEL(W=$workers): load=${fmt_f64_2(load_ms)}ms audio=${fmt_f64_2(total_audio_s)}s wall=${fmt_f64_4(avg_wall_s)}s rtf=${fmt_f64_4(overall_rtf)} (${fmt_f64_2(x_rt)}x RT) cpu=${fmt_f64_2(cpu_pct)}% rss=${fmt_f64_2(rss_kb.to_f64() / 1024.0)}MB\n")?
+            std.sys.Stdio.write_out("PARALLEL(W=$workers,B=$batch_size): load=${fmt_f64_2(load_ms)}ms audio=${fmt_f64_2(total_audio_s)}s wall=${fmt_f64_4(avg_wall_s)}s rtf=${fmt_f64_4(overall_rtf)} (${fmt_f64_2(x_rt)}x RT) cpu=${fmt_f64_2(cpu_pct)}% rss=${fmt_f64_2(rss_kb.to_f64() / 1024.0)}MB\n")?
         }
         return 0
     }
