@@ -5,8 +5,9 @@
 // struct of function pointers (`const OrtApi*`). Blood's `extern service` imports
 // direct C symbols and does not call C struct-of-function-pointer vtables directly.
 // This shim wraps the OrtApi vtable dispatch and manages preallocated ping-pong
-// OrtValue buffers for Zipformer's 74 cached encoder state tensors so each chunk
-// runs with zero per-call heap allocations.
+// OrtValue buffers for Zipformer's 74 cached encoder state tensors (both single-stream
+// and dynamic multi-stream batched execution) so each chunk runs with zero per-call
+// heap allocations.
 
 #include <onnxruntime_c_api.h>
 #include <stdint.h>
@@ -15,24 +16,21 @@
 #include <stdio.h>
 #include <time.h>
 #include <dlfcn.h>
-
-#if defined(__APPLE__)
 #include <sys/resource.h>
-#else
-#include <sys/resource.h>
-#endif
 
 #define KIRI_MAX_STATE_TENSORS 128
 #define KIRI_MAX_BEAM 16
+#define KIRI_MAX_BATCH 64
 
 typedef struct {
     char* name;
     char* out_name;
     int64_t dims[8];
     size_t ndims;
+    int batch_axis;          // axis with dynamic batch dim 'N' (0 or 1; -1 if static)
     ONNXTensorElementDataType elem_type;
-    size_t num_elems;
-    size_t byte_size;
+    size_t num_elems;        // elements for batch=1
+    size_t byte_size;        // bytes for batch=1
 } StateSpec;
 
 typedef struct {
@@ -57,7 +55,6 @@ typedef struct {
     size_t num_states;       // 74 for kiri-asr-small
     StateSpec states[KIRI_MAX_STATE_TENSORS];
 
-    // Name arrays for ORT Run()
     const char* enc_in_names[KIRI_MAX_STATE_TENSORS + 1];
     const char* enc_out_names[KIRI_MAX_STATE_TENSORS + 1];
     char* enc_x_name;
@@ -73,33 +70,44 @@ typedef struct {
 
 typedef struct {
     KiriOrtModel* model;
-    // Ping-pong state buffers: bank 0 and bank 1
     void* state_bufs[2][KIRI_MAX_STATE_TENSORS];
     OrtValue* state_vals[2][KIRI_MAX_STATE_TENSORS];
     int active_bank;
 
-    // Preallocated encoder I/O buffers & OrtValues
     float* enc_x_buf;
     OrtValue* enc_x_val;
     float* enc_out_buf;
     OrtValue* enc_out_val;
 
-    // Preallocated decoder I/O buffers & OrtValues
     int64_t* dec_y_buf;
     OrtValue* dec_y_val;
     float* dec_out_buf;
     OrtValue* dec_out_val;
 
-    // Preallocated joiner I/O buffers for batch=1 fast path & beam path
-    float* join_enc_buf;     // [KIRI_MAX_BEAM * joiner_dim]
-    float* join_dec_buf;     // [KIRI_MAX_BEAM * joiner_dim]
-    float* join_out_buf;     // [KIRI_MAX_BEAM * vocab_size]
-    OrtValue* join_enc_val1; // batch=1 preallocated
-    OrtValue* join_dec_val1; // batch=1 preallocated
-    OrtValue* join_out_val1; // batch=1 preallocated
+    float* join_enc_buf;
+    float* join_dec_buf;
+    float* join_out_buf;
+    OrtValue* join_enc_val1;
+    OrtValue* join_dec_val1;
+    OrtValue* join_out_val1;
 
     char last_error[512];
 } KiriOrtStream;
+
+typedef struct {
+    KiriOrtModel* model;
+    int32_t batch_size;
+    void* state_bufs[2][KIRI_MAX_STATE_TENSORS];
+    OrtValue* state_vals[2][KIRI_MAX_STATE_TENSORS];
+    int active_bank;
+
+    float* enc_x_buf;
+    OrtValue* enc_x_val;
+    float* enc_out_buf;
+    OrtValue* enc_out_val;
+
+    char last_error[512];
+} KiriOrtBatch;
 
 static int check_status(const OrtApi* api, OrtStatus* st, char* err_buf, size_t err_cap) {
     if (st == NULL) return 0;
@@ -234,7 +242,7 @@ uint64_t kiri_ort_model_load(
         OrtStatus* sp_st = api->AddSessionConfigEntry(so, "session.intra_op.allow_spinning", "0");
         if (sp_st) api->ReleaseStatus(sp_st);
     }
-    (void)provider_id; // CPUExecutionProvider is default; CoreML/CUDA are optional compile-time providers
+    (void)provider_id;
 
     if (check_status(api, api->CreateSession(env->env, enc_path, so, &m->enc_sess), m->last_error, sizeof(m->last_error)) != 0) goto fail;
     if (check_status(api, api->CreateSession(env->env, dec_path, so, &m->dec_sess), m->last_error, sizeof(m->last_error)) != 0) goto fail;
@@ -258,7 +266,7 @@ uint64_t kiri_ort_model_load(
     }
     m->chunk_frames = atoi(t_val);
     m->chunk_shift = atoi(shift_val);
-    m->enc_out_frames = m->chunk_shift / 4; // Zipformer 4x subsampling -> 8 frames for 32
+    m->enc_out_frames = m->chunk_shift / 4;
     alloc->Free(alloc, t_val);
     alloc->Free(alloc, shift_val);
     api->ReleaseModelMetadata(meta);
@@ -296,20 +304,24 @@ uint64_t kiri_ort_model_load(
         int64_t dims[8] = {0};
         if (ndims > 8) ndims = 8;
         api->GetDimensions(tsi, dims, ndims);
+        int batch_axis = -1;
         size_t num_elems = 1;
         for (size_t d = 0; d < ndims; d++) {
-            if (dims[d] <= 0) dims[d] = 1; // batch dim 'N' -> 1
+            if (dims[d] <= 0) {
+                batch_axis = (int)d;
+                dims[d] = 1;
+            }
             num_elems *= (size_t)dims[d];
         }
         api->ReleaseTypeInfo(ti);
 
         StateSpec* sp = &m->states[state_idx];
         sp->name = name;
-        // Output name is "new_" + name
         sp->out_name = (char*)malloc(strlen(name) + 5);
         sprintf(sp->out_name, "new_%s", name);
         memcpy(sp->dims, dims, sizeof(dims));
         sp->ndims = ndims;
+        sp->batch_axis = batch_axis;
         sp->elem_type = etype;
         sp->num_elems = num_elems;
         sp->byte_size = num_elems * elem_size_of(etype);
@@ -439,7 +451,6 @@ uint64_t kiri_ort_stream_create(uint64_t model_h) {
     s->model = m;
     s->active_bank = 0;
 
-    // Allocate ping-pong state buffers & zero-copy OrtValues
     for (int b = 0; b < 2; b++) {
         for (size_t i = 0; i < m->num_states; i++) {
             StateSpec* sp = &m->states[i];
@@ -453,7 +464,6 @@ uint64_t kiri_ort_stream_create(uint64_t model_h) {
         }
     }
 
-    // Encoder x [1, chunk_frames, 80] & encoder_out [1, enc_out_frames, joiner_dim]
     {
         size_t x_elems = (size_t)m->chunk_frames * 80;
         s->enc_x_buf = (float*)calloc(x_elems, sizeof(float));
@@ -472,7 +482,6 @@ uint64_t kiri_ort_stream_create(uint64_t model_h) {
         if (st != NULL) { api->ReleaseStatus(st); goto fail; }
     }
 
-    // Decoder y [1, context_size] & decoder_out [1, joiner_dim]
     {
         s->dec_y_buf = (int64_t*)calloc((size_t)m->context_size, sizeof(int64_t));
         int64_t y_dims[2] = {1, m->context_size};
@@ -489,7 +498,6 @@ uint64_t kiri_ort_stream_create(uint64_t model_h) {
         if (st != NULL) { api->ReleaseStatus(st); goto fail; }
     }
 
-    // Joiner buffers & batch=1 fast-path OrtValues
     {
         s->join_enc_buf = (float*)calloc((size_t)KIRI_MAX_BEAM * (size_t)m->joiner_dim, sizeof(float));
         s->join_dec_buf = (float*)calloc((size_t)KIRI_MAX_BEAM * (size_t)m->joiner_dim, sizeof(float));
@@ -513,7 +521,6 @@ uint64_t kiri_ort_stream_create(uint64_t model_h) {
     return (uint64_t)(uintptr_t)s;
 
 fail:
-    // Cleanup on failure
     if (s->join_out_val1) api->ReleaseValue(s->join_out_val1);
     if (s->join_dec_val1) api->ReleaseValue(s->join_dec_val1);
     if (s->join_enc_val1) api->ReleaseValue(s->join_enc_val1);
@@ -576,7 +583,6 @@ void kiri_ort_stream_destroy(uint64_t stream_h) {
     free(s);
 }
 
-// Run one encoder chunk with ping-pong preallocated state tensors (zero heap allocs).
 int32_t kiri_ort_stream_encode_chunk(
     uint64_t stream_h,
     const float* feats, size_t feats_len,
@@ -614,6 +620,159 @@ int32_t kiri_ort_stream_encode_chunk(
 
     s->active_bank = nxt;
     memcpy(enc_out, s->enc_out_buf, expected_out * sizeof(float));
+    return m->enc_out_frames;
+}
+
+// ============================================================================
+// Dynamic multi-stream batched encoder (N concurrent streams per ORT Run call)
+// ============================================================================
+
+uint64_t kiri_ort_batch_create(uint64_t model_h, int32_t batch_size) {
+    if (!model_h || batch_size <= 0 || batch_size > KIRI_MAX_BATCH) return 0;
+    KiriOrtModel* m = (KiriOrtModel*)(uintptr_t)model_h;
+    const OrtApi* api = m->env->api;
+    OrtMemoryInfo* mem = m->env->mem_info;
+
+    KiriOrtBatch* bt = (KiriOrtBatch*)calloc(1, sizeof(KiriOrtBatch));
+    if (!bt) return 0;
+    bt->model = m;
+    bt->batch_size = batch_size;
+    bt->active_bank = 0;
+
+    for (int b = 0; b < 2; b++) {
+        for (size_t i = 0; i < m->num_states; i++) {
+            StateSpec* sp = &m->states[i];
+            int64_t dims[8];
+            memcpy(dims, sp->dims, sizeof(dims));
+            int axis = sp->batch_axis >= 0 ? sp->batch_axis : 0;
+            dims[axis] = (int64_t)batch_size;
+            size_t total_bytes = sp->byte_size * (size_t)batch_size;
+            void* buf = calloc(1, total_bytes);
+            if (!buf) goto fail;
+            bt->state_bufs[b][i] = buf;
+            OrtStatus* st = api->CreateTensorWithDataAsOrtValue(
+                mem, buf, total_bytes, dims, sp->ndims, sp->elem_type, &bt->state_vals[b][i]
+            );
+            if (st != NULL) { api->ReleaseStatus(st); goto fail; }
+        }
+    }
+
+    {
+        size_t x_elems = (size_t)batch_size * (size_t)m->chunk_frames * 80;
+        bt->enc_x_buf = (float*)calloc(x_elems, sizeof(float));
+        int64_t x_dims[3] = {batch_size, m->chunk_frames, 80};
+        OrtStatus* st = api->CreateTensorWithDataAsOrtValue(
+            mem, bt->enc_x_buf, x_elems * sizeof(float), x_dims, 3, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &bt->enc_x_val
+        );
+        if (st != NULL) { api->ReleaseStatus(st); goto fail; }
+
+        size_t out_elems = (size_t)batch_size * (size_t)m->enc_out_frames * (size_t)m->joiner_dim;
+        bt->enc_out_buf = (float*)calloc(out_elems, sizeof(float));
+        int64_t out_dims[3] = {batch_size, m->enc_out_frames, m->joiner_dim};
+        st = api->CreateTensorWithDataAsOrtValue(
+            mem, bt->enc_out_buf, out_elems * sizeof(float), out_dims, 3, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &bt->enc_out_val
+        );
+        if (st != NULL) { api->ReleaseStatus(st); goto fail; }
+    }
+
+    return (uint64_t)(uintptr_t)bt;
+
+fail:
+    if (bt->enc_out_val) api->ReleaseValue(bt->enc_out_val);
+    if (bt->enc_x_val) api->ReleaseValue(bt->enc_x_val);
+    free(bt->enc_out_buf);
+    free(bt->enc_x_buf);
+    for (int b = 0; b < 2; b++) {
+        for (size_t i = 0; i < m->num_states; i++) {
+            if (bt->state_vals[b][i]) api->ReleaseValue(bt->state_vals[b][i]);
+            free(bt->state_bufs[b][i]);
+        }
+    }
+    free(bt);
+    return 0;
+}
+
+void kiri_ort_batch_reset_slot(uint64_t batch_h, int32_t slot_idx) {
+    if (!batch_h) return;
+    KiriOrtBatch* bt = (KiriOrtBatch*)(uintptr_t)batch_h;
+    if (slot_idx < 0 || slot_idx >= bt->batch_size) return;
+    KiriOrtModel* m = bt->model;
+    int cur = bt->active_bank;
+    size_t N = (size_t)bt->batch_size;
+    size_t slot = (size_t)slot_idx;
+
+    for (size_t i = 0; i < m->num_states; i++) {
+        StateSpec* sp = &m->states[i];
+        int axis = sp->batch_axis >= 0 ? sp->batch_axis : 0;
+        size_t esz = elem_size_of(sp->elem_type);
+        size_t outer = 1;
+        for (int d = 0; d < axis; d++) outer *= (size_t)sp->dims[d];
+        size_t inner = 1;
+        for (size_t d = (size_t)axis + 1; d < sp->ndims; d++) inner *= (size_t)sp->dims[d];
+        size_t inner_bytes = inner * esz;
+        uint8_t* base = (uint8_t*)bt->state_bufs[cur][i];
+        for (size_t o = 0; o < outer; o++) {
+            memset(base + (o * N + slot) * inner_bytes, 0, inner_bytes);
+        }
+    }
+}
+
+void kiri_ort_batch_destroy(uint64_t batch_h) {
+    if (!batch_h) return;
+    KiriOrtBatch* bt = (KiriOrtBatch*)(uintptr_t)batch_h;
+    KiriOrtModel* m = bt->model;
+    const OrtApi* api = m->env->api;
+    if (bt->enc_out_val) api->ReleaseValue(bt->enc_out_val);
+    if (bt->enc_x_val) api->ReleaseValue(bt->enc_x_val);
+    free(bt->enc_out_buf);
+    free(bt->enc_x_buf);
+    for (int b = 0; b < 2; b++) {
+        for (size_t i = 0; i < m->num_states; i++) {
+            if (bt->state_vals[b][i]) api->ReleaseValue(bt->state_vals[b][i]);
+            free(bt->state_bufs[b][i]);
+        }
+    }
+    free(bt);
+}
+
+int32_t kiri_ort_batch_encode_chunk(
+    uint64_t batch_h,
+    const float* feats, size_t feats_len,
+    float* enc_out, size_t enc_out_len
+) {
+    if (!batch_h || !feats || !enc_out) return -1;
+    KiriOrtBatch* bt = (KiriOrtBatch*)(uintptr_t)batch_h;
+    KiriOrtModel* m = bt->model;
+    const OrtApi* api = m->env->api;
+
+    size_t N = (size_t)bt->batch_size;
+    size_t expected_in = N * (size_t)m->chunk_frames * 80;
+    size_t expected_out = N * (size_t)m->enc_out_frames * (size_t)m->joiner_dim;
+    if (feats_len < expected_in || enc_out_len < expected_out) return -2;
+
+    memcpy(bt->enc_x_buf, feats, expected_in * sizeof(float));
+
+    int cur = bt->active_bank;
+    int nxt = cur ^ 1;
+    const OrtValue* inputs[KIRI_MAX_STATE_TENSORS + 1];
+    OrtValue* outputs[KIRI_MAX_STATE_TENSORS + 1];
+
+    inputs[0] = bt->enc_x_val;
+    outputs[0] = bt->enc_out_val;
+    for (size_t i = 0; i < m->num_states; i++) {
+        inputs[i + 1] = bt->state_vals[cur][i];
+        outputs[i + 1] = bt->state_vals[nxt][i];
+    }
+
+    OrtStatus* st = api->Run(
+        m->enc_sess, NULL,
+        m->enc_in_names, inputs, m->num_states + 1,
+        m->enc_out_names, m->num_states + 1, outputs
+    );
+    if (check_status(api, st, bt->last_error, sizeof(bt->last_error)) != 0) return -3;
+
+    bt->active_bank = nxt;
+    memcpy(enc_out, bt->enc_out_buf, expected_out * sizeof(float));
     return m->enc_out_frames;
 }
 
@@ -662,7 +821,6 @@ int32_t kiri_ort_stream_join(
     const char* out_names[1] = { m->join_out_name };
 
     if (batch_n == 1) {
-        // Zero-allocation fast path for greedy search / beam=1
         memcpy(s->join_enc_buf, enc_frame, d * sizeof(float));
         memcpy(s->join_dec_buf, dec_batch, d * sizeof(float));
         const OrtValue* inputs[2] = { s->join_enc_val1, s->join_dec_val1 };
@@ -673,7 +831,6 @@ int32_t kiri_ort_stream_join(
         return (int32_t)v;
     }
 
-    // Batched path for modified_beam_search (batch_n > 1)
     for (int32_t b = 0; b < batch_n; b++) {
         memcpy(s->join_enc_buf + (size_t)b * d, enc_frame, d * sizeof(float));
     }

@@ -33,6 +33,16 @@ pub extern service Ort {
         mut enc_out: [f32]
     ) -> i32 = "kiri_ort_stream_encode_chunk"
 
+    fn batch_create(model_h: u64, batch_size: i32) -> u64 = "kiri_ort_batch_create"
+    fn batch_reset_slot(batch_h: u64, slot_idx: i32) = "kiri_ort_batch_reset_slot"
+    fn batch_destroy(batch_h: u64) = "kiri_ort_batch_destroy"
+
+    fn batch_encode_chunk(
+        batch_h: u64,
+        feats: [f32],
+        mut enc_out: [f32]
+    ) -> i32 = "kiri_ort_batch_encode_chunk"
+
     fn stream_decode(
         stream_h: u64,
         y: [i64],

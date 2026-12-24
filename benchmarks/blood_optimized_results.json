@@ -1,0 +1,658 @@
+{
+  "blood_fp32_opt_n1_t1": {
+    "load_ms": 296.86,
+    "batch_size": 1,
+    "total_audio_s": 148.94,
+    "total_wall_s": 10.3556,
+    "overall_rtf": 0.0695,
+    "audio_s_per_wall_s": 14.38,
+    "cpu_utilization_pct": 100.02,
+    "peak_rss_mb": 178.46,
+    "items": [
+      {
+        "file": "en_01.wav",
+        "duration_s": 3.22,
+        "avg_ms": 225.01,
+        "best_ms": 221.37,
+        "rtf": 0.07,
+        "ttft_ms": 109.96,
+        "resample_ms": 0.0,
+        "fbank_ms": 2.01,
+        "encoder_ms": 223.54,
+        "decoder_ms": 0.0,
+        "joiner_ms": 2.54,
+        "text": "seve outwitch of the"
+      },
+      {
+        "file": "en_02.wav",
+        "duration_s": 4.32,
+        "avg_ms": 322.86,
+        "best_ms": 316.98,
+        "rtf": 0.0747,
+        "ttft_ms": 43.13,
+        "resample_ms": 0.0,
+        "fbank_ms": 2.63,
+        "encoder_ms": 310.31,
+        "decoder_ms": 0.0,
+        "joiner_ms": 3.26,
+        "text": "many people don think about the mis innource because they have feathers and confly"
+      },
+      {
+        "file": "en_03.wav",
+        "duration_s": 4.8,
+        "avg_ms": 319.87,
+        "best_ms": 315.14,
+        "rtf": 0.0666,
+        "ttft_ms": 19.41,
+        "resample_ms": 0.0,
+        "fbank_ms": 2.84,
+        "encoder_ms": 308.23,
+        "decoder_ms": 0.0,
+        "joiner_ms": 3.34,
+        "text": "the night between one fifty and 20 copies were veined now known as then leprodsides"
+      },
+      {
+        "file": "en_04.wav",
+        "duration_s": 5.72,
+        "avg_ms": 391.82,
+        "best_ms": 389.41,
+        "rtf": 0.0685,
+        "ttft_ms": 86.89,
+        "resample_ms": 0.0,
+        "fbank_ms": 3.29,
+        "encoder_ms": 381.27,
+        "decoder_ms": 0.0,
+        "joiner_ms": 4.14,
+        "text": "the internet comminds elements a both mass and an interpersonal communication"
+      },
+      {
+        "file": "en_05.wav",
+        "duration_s": 5.76,
+        "avg_ms": 372.08,
+        "best_ms": 368.7,
+        "rtf": 0.0646,
+        "ttft_ms": 19.86,
+        "resample_ms": 0.0,
+        "fbank_ms": 3.29,
+        "encoder_ms": 360.66,
+        "decoder_ms": 0.0,
+        "joiner_ms": 4.02,
+        "text": "the cabbage juis changes colour depending on how a static basic alklined the chemical is"
+      },
+      {
+        "file": "km_01.wav",
+        "duration_s": 8.76,
+        "avg_ms": 592.38,
+        "best_ms": 590.24,
+        "rtf": 0.0676,
+        "ttft_ms": 85.2,
+        "resample_ms": 0.0,
+        "fbank_ms": 5.0,
+        "encoder_ms": 582.37,
+        "decoder_ms": 0.0,
+        "joiner_ms": 6.23,
+        "text": "សំណើមនៅលើដៃរបស់អ្នកនឹងមានប្រតិកម្មជាមួយនឹងស្រទាប់ខាងក្រៅ ដែលនឹងអាចដឹងជាមុនបាន រួចបង្កើតជាសំបកមួយប្រភេទ"
+      },
+      {
+        "file": "km_01_48khz.wav",
+        "duration_s": 8.76,
+        "avg_ms": 623.45,
+        "best_ms": 617.29,
+        "rtf": 0.0712,
+        "ttft_ms": 88.57,
+        "resample_ms": 2.29,
+        "fbank_ms": 4.92,
+        "encoder_ms": 614.63,
+        "decoder_ms": 0.0,
+        "joiner_ms": 6.8,
+        "text": "សំណើមនៅលើដៃរបស់អ្នកនឹងមានប្រតិកម្មជាមួយនឹងស្រទាប់ខាងក្រៅ ដែលនឹងអាចដឹងជាមុនបាន រួចបង្កើតជាសំបកមួយប្រភេទ"
+      },
+      {
+        "file": "km_02.wav",
+        "duration_s": 9.66,
+        "avg_ms": 669.9,
+        "best_ms": 656.8,
+        "rtf": 0.0693,
+        "ttft_ms": 109.27,
+        "resample_ms": 0.0,
+        "fbank_ms": 5.49,
+        "encoder_ms": 643.56,
+        "decoder_ms": 0.0,
+        "joiner_ms": 6.79,
+        "text": "ជាលទ្ធផល អ្នកសម្តែងបានជួបបុរីកញ្ឆែនៅលើឆាក ហើយរងល្ខោននេះផ្ទាល់កំពុងតែលើកទឹកចិត្តឱ្យទស្សនិកជនចូលរួម"
+      },
+      {
+        "file": "km_03.wav",
+        "duration_s": 15.72,
+        "avg_ms": 1118.26,
+        "best_ms": 1090.8,
+        "rtf": 0.0711,
+        "ttft_ms": 158.94,
+        "resample_ms": 0.0,
+        "fbank_ms": 8.65,
+        "encoder_ms": 1123.18,
+        "decoder_ms": 0.0,
+        "joiner_ms": 12.44,
+        "text": "មនុស្សមួយចំនួនគិតថា ក៏និយាយត្រូវ ប៉ុន្តែមនុស្សជាច្រើនជឿថាគាត់និយាយមិនត្រូវទេ គាត់ថាប្រព័ន្ធព្រះអាទិត្យធ្វើដំណើរវិលជំនី រួមទាំងព្រះអាទិត្យ និងផ្កាយដទៃទៀតផងដែរ"
+      },
+      {
+        "file": "km_04.wav",
+        "duration_s": 17.4,
+        "avg_ms": 1233.13,
+        "best_ms": 1219.52,
+        "rtf": 0.0709,
+        "ttft_ms": 231.98,
+        "resample_ms": 0.0,
+        "fbank_ms": 9.51,
+        "encoder_ms": 1195.61,
+        "decoder_ms": 0.0,
+        "joiner_ms": 12.97,
+        "text": "លំហូរចរាចរណ៍គឺជាការសិក្សាទៅលើចលនារបស់អ្នកបើកបរ និងយានយន្តជាលក្ខណៈបុគ្គលម្នាក់ៗរវាងចំណុចពីរ និងអន្តរកម្មដែលពួកគេមានចំពោះគ្នាទៅវិញទៅមក"
+      },
+      {
+        "file": "km_05.wav",
+        "duration_s": 18.36,
+        "avg_ms": 1263.32,
+        "best_ms": 1252.66,
+        "rtf": 0.0688,
+        "ttft_ms": 258.23,
+        "resample_ms": 0.0,
+        "fbank_ms": 10.08,
+        "encoder_ms": 1228.2,
+        "decoder_ms": 0.0,
+        "joiner_ms": 12.9,
+        "text": "ទីក្រុងនេះក៏ជាមូលដ្ឋានដើម្បីឡើងភ្នំភ្លើង នេរ៉ាកនគោ រួមជាមួយនឹងការតាម ontent golara ដែលមានតម្លៃធំបំផុតនៅអាហ្វ្រិក"
+      },
+      {
+        "file": "km_long.wav",
+        "duration_s": 34.14,
+        "avg_ms": 2364.34,
+        "best_ms": 2332.76,
+        "rtf": 0.0693,
+        "ttft_ms": 92.38,
+        "resample_ms": 0.0,
+        "fbank_ms": 18.52,
+        "encoder_ms": 2287.36,
+        "decoder_ms": 0.0,
+        "joiner_ms": 24.47,
+        "text": "សំណើមនៅលើដៃរបស់អ្នកនឹងមានប្រតិកម្មជាមួយនឹងស្រទាប់ខាងក្រៅ ដែលនឹងអាចដឹងជាមុនបាន រួចបង្កើតជាសំបកមួយប្រភេទជាលទ្ធផលអ្នកសម្តែងបានជក់បុរីកញ្ឆានៅលើឆាត ហើយរោងល្ខោននេះផ្ទាល់កំពុងតែលើកទឹកចិត្តឱ្យទស្សនិកជនចូលរួមមនុស្សមួយចំនួនគិតថា កុំនិយាយត្រូវ ប៉ុន្តែបើដូចជាជឿថាក៏និយាយមិនត្រូវទេ គាត់ថាប្រព័ន្ធព្រះអាទិត្យធ្វើដំណើរវិលជុំវិញផែនដី រួមទាំងព្រះអាទិត្យ និងផ្កាយដទៃទៀតផងដែរ"
+      },
+      {
+        "file": "mixed_01.wav",
+        "duration_s": 12.33,
+        "avg_ms": 859.16,
+        "best_ms": 855.89,
+        "rtf": 0.0697,
+        "ttft_ms": 83.1,
+        "resample_ms": 0.0,
+        "fbank_ms": 7.01,
+        "encoder_ms": 838.61,
+        "decoder_ms": 0.0,
+        "joiner_ms": 8.99,
+        "text": "សំណើមនៅលើដៃរបស់អ្នកនឹងមានប្រតិកម្មជាមួយនឹងស្រទាប់ខាងក្រៅ ដែលនឹងអាចដឹងជាមុនបាន រួចបង្កើតជាសំបកមួយប្រភេទ these iserve outwitch indi"
+      }
+    ],
+    "exact_parity_vs_py": "13/13",
+    "km_cer_pct": 8.07,
+    "en_wer_pct": 62.92
+  },
+  "blood_fp32_opt_b4_t1": {
+    "load_ms": 320.26,
+    "batch_size": 4,
+    "total_audio_s": 148.94,
+    "total_wall_s": 5.9884,
+    "overall_rtf": 0.0402,
+    "audio_s_per_wall_s": 24.87,
+    "cpu_utilization_pct": 100.02,
+    "peak_rss_mb": 205.0,
+    "items": [
+      {
+        "file": "en_01.wav",
+        "duration_s": 3.22,
+        "text": "seve outwitch of the"
+      },
+      {
+        "file": "en_02.wav",
+        "duration_s": 4.32,
+        "text": "many people don think about the mis innource because they have feathers and confly"
+      },
+      {
+        "file": "en_03.wav",
+        "duration_s": 4.8,
+        "text": "the night between one fifty and 20 copies were veined now known as then leprodsides"
+      },
+      {
+        "file": "en_04.wav",
+        "duration_s": 5.72,
+        "text": "the internet comminds elements a both mass and an interpersonal communication"
+      },
+      {
+        "file": "en_05.wav",
+        "duration_s": 5.76,
+        "text": "the cabbage juis changes colour depending on how a static basic alklined the chemical is"
+      },
+      {
+        "file": "km_01.wav",
+        "duration_s": 8.76,
+        "text": "សំណើមនៅលើដៃរបស់អ្នកនឹងមានប្រតិកម្មជាមួយនឹងស្រទាប់ខាងក្រៅ ដែលនឹងអាចដឹងជាមុនបាន រួចបង្កើតជាសំបកមួយប្រភេទ"
+      },
+      {
+        "file": "km_01_48khz.wav",
+        "duration_s": 8.76,
+        "text": "សំណើមនៅលើដៃរបស់អ្នកនឹងមានប្រតិកម្មជាមួយនឹងស្រទាប់ខាងក្រៅ ដែលនឹងអាចដឹងជាមុនបាន រួចបង្កើតជាសំបកមួយប្រភេទ"
+      },
+      {
+        "file": "km_02.wav",
+        "duration_s": 9.66,
+        "text": "ជាលទ្ធផល អ្នកសម្តែងបានជួបបុរីកញ្ឆែនៅលើឆាក ហើយរងល្ខោននេះផ្ទាល់កំពុងតែលើកទឹកចិត្តឱ្យទស្សនិកជនចូលរួម"
+      },
+      {
+        "file": "km_03.wav",
+        "duration_s": 15.72,
+        "text": "មនុស្សមួយចំនួនគិតថា ក៏និយាយត្រូវ ប៉ុន្តែមនុស្សជាច្រើនជឿថាគាត់និយាយមិនត្រូវទេ គាត់ថាប្រព័ន្ធព្រះអាទិត្យធ្វើដំណើរវិលជំនី រួមទាំងព្រះអាទិត្យ និងផ្កាយដទៃទៀតផងដែរ"
+      },
+      {
+        "file": "km_04.wav",
+        "duration_s": 17.4,
+        "text": "លំហូរចរាចរណ៍គឺជាការសិក្សាទៅលើចលនារបស់អ្នកបើកបរ និងយានយន្តជាលក្ខណៈបុគ្គលម្នាក់ៗរវាងចំណុចពីរ និងអន្តរកម្មដែលពួកគេមានចំពោះគ្នាទៅវិញទៅមក"
+      },
+      {
+        "file": "km_05.wav",
+        "duration_s": 18.36,
+        "text": "ទីក្រុងនេះក៏ជាមូលដ្ឋានដើម្បីឡើងភ្នំភ្លើង នេរ៉ាកនគោ រួមជាមួយនឹងការតាម ontent golara ដែលមានតម្លៃធំបំផុតនៅអាហ្វ្រិក"
+      },
+      {
+        "file": "km_long.wav",
+        "duration_s": 34.14,
+        "text": "សំណើមនៅលើដៃរបស់អ្នកនឹងមានប្រតិកម្មជាមួយនឹងស្រទាប់ខាងក្រៅ ដែលនឹងអាចដឹងជាមុនបាន រួចបង្កើតជាសំបកមួយប្រភេទជាលទ្ធផលអ្នកសម្តែងបានជក់បុរីកញ្ឆានៅលើឆាត ហើយរោងល្ខោននេះផ្ទាល់កំពុងតែលើកទឹកចិត្តឱ្យទស្សនិកជនចូលរួមមនុស្សមួយចំនួនគិតថា កុំនិយាយត្រូវ ប៉ុន្តែបើដូចជាជឿថាក៏និយាយមិនត្រូវទេ គាត់ថាប្រព័ន្ធព្រះអាទិត្យធ្វើដំណើរវិលជុំវិញផែនដី រួមទាំងព្រះអាទិត្យ និងផ្កាយដទៃទៀតផងដែរ"
+      },
+      {
+        "file": "mixed_01.wav",
+        "duration_s": 12.33,
+        "text": "សំណើមនៅលើដៃរបស់អ្នកនឹងមានប្រតិកម្មជាមួយនឹងស្រទាប់ខាងក្រៅ ដែលនឹងអាចដឹងជាមុនបាន រួចបង្កើតជាសំបកមួយប្រភេទ these iserve outwitch indi"
+      }
+    ],
+    "exact_parity_vs_py": "13/13",
+    "km_cer_pct": 8.07,
+    "en_wer_pct": 62.92
+  },
+  "blood_int8_opt_n1_t1": {
+    "load_ms": 120.45,
+    "batch_size": 1,
+    "total_audio_s": 148.94,
+    "total_wall_s": 4.9931,
+    "overall_rtf": 0.0335,
+    "audio_s_per_wall_s": 29.83,
+    "cpu_utilization_pct": 99.97,
+    "peak_rss_mb": 84.22,
+    "items": [
+      {
+        "file": "en_01.wav",
+        "duration_s": 3.22,
+        "avg_ms": 110.66,
+        "best_ms": 103.23,
+        "rtf": 0.0344,
+        "ttft_ms": 46.18,
+        "resample_ms": 0.0,
+        "fbank_ms": 1.91,
+        "encoder_ms": 100.03,
+        "decoder_ms": 0.0,
+        "joiner_ms": 0.93,
+        "text": "seve outwitch of the"
+      },
+      {
+        "file": "en_02.wav",
+        "duration_s": 4.32,
+        "avg_ms": 184.42,
+        "best_ms": 179.1,
+        "rtf": 0.0427,
+        "ttft_ms": 24.21,
+        "resample_ms": 0.0,
+        "fbank_ms": 2.63,
+        "encoder_ms": 174.2,
+        "decoder_ms": 0.0,
+        "joiner_ms": 1.59,
+        "text": "many people don think about the mis innource because they have feathers and confly"
+      },
+      {
+        "file": "en_03.wav",
+        "duration_s": 4.8,
+        "avg_ms": 192.05,
+        "best_ms": 186.03,
+        "rtf": 0.04,
+        "ttft_ms": 9.26,
+        "resample_ms": 0.0,
+        "fbank_ms": 2.8,
+        "encoder_ms": 180.84,
+        "decoder_ms": 0.0,
+        "joiner_ms": 1.72,
+        "text": "the night between one fifty and 200 copies were veined now known as then leprodsides"
+      },
+      {
+        "file": "en_04.wav",
+        "duration_s": 5.72,
+        "avg_ms": 201.42,
+        "best_ms": 167.64,
+        "rtf": 0.0352,
+        "ttft_ms": 48.52,
+        "resample_ms": 0.0,
+        "fbank_ms": 3.3,
+        "encoder_ms": 222.25,
+        "decoder_ms": 0.0,
+        "joiner_ms": 2.15,
+        "text": "the internet comminds elements a both mass and an interpersonal communication"
+      },
+      {
+        "file": "en_05.wav",
+        "duration_s": 5.76,
+        "avg_ms": 209.2,
+        "best_ms": 192.02,
+        "rtf": 0.0363,
+        "ttft_ms": 10.56,
+        "resample_ms": 0.0,
+        "fbank_ms": 3.41,
+        "encoder_ms": 186.29,
+        "decoder_ms": 0.0,
+        "joiner_ms": 1.73,
+        "text": "the cabbage juis changes colour depending on how a static basic alklined the chemical is"
+      },
+      {
+        "file": "km_01.wav",
+        "duration_s": 8.76,
+        "avg_ms": 298.32,
+        "best_ms": 294.75,
+        "rtf": 0.0341,
+        "ttft_ms": 44.07,
+        "resample_ms": 0.0,
+        "fbank_ms": 4.94,
+        "encoder_ms": 289.94,
+        "decoder_ms": 0.0,
+        "joiner_ms": 2.75,
+        "text": "សំណើមនៅលើដៃរបស់អ្នកនឹងមានប្រតិកម្មជាមួយនឹងស្រទាប់ខាងក្រៅ ដែលនឹងអាចដឹងជាមុនបាន រួចបង្កើតជាសំបកមួយប្រភេទ"
+      },
+      {
+        "file": "km_01_48khz.wav",
+        "duration_s": 8.76,
+        "avg_ms": 289.74,
+        "best_ms": 279.24,
+        "rtf": 0.0331,
+        "ttft_ms": 38.76,
+        "resample_ms": 2.23,
+        "fbank_ms": 4.72,
+        "encoder_ms": 274.3,
+        "decoder_ms": 0.0,
+        "joiner_ms": 2.52,
+        "text": "សំណើមនៅលើដៃរបស់អ្នកនឹងមានប្រតិកម្មជាមួយនឹងស្រទាប់ខាងក្រៅ ដែលនឹងអាចដឹងជាមុនបាន រួចបង្កើតជាសំបកមួយប្រភេទ"
+      },
+      {
+        "file": "km_02.wav",
+        "duration_s": 9.66,
+        "avg_ms": 325.74,
+        "best_ms": 299.66,
+        "rtf": 0.0337,
+        "ttft_ms": 54.86,
+        "resample_ms": 0.0,
+        "fbank_ms": 5.5,
+        "encoder_ms": 326.9,
+        "decoder_ms": 0.0,
+        "joiner_ms": 3.1,
+        "text": "ជាលទ្ធផល អ្នកសម្តែងបានជួបបារីកញ្ឆែនៅលើឆាក ហើយរងល្ខោននេះផ្ទាល់កំពុងតែលើកទឹកចិត្តឱ្យទស្សនិកជនចូលរួម"
+      },
+      {
+        "file": "km_03.wav",
+        "duration_s": 15.72,
+        "avg_ms": 469.09,
+        "best_ms": 425.3,
+        "rtf": 0.0298,
+        "ttft_ms": 61.8,
+        "resample_ms": 0.0,
+        "fbank_ms": 8.76,
+        "encoder_ms": 411.62,
+        "decoder_ms": 0.0,
+        "joiner_ms": 4.08,
+        "text": "មនុស្សមួយចំនួនគិតថា ក៏និយាយត្រូវ ប៉ុន្តែមនុស្សជាច្រើនជឿថាគាត់និយាយមិនត្រូវទេ គាត់ថាប្រព័ន្ធព្រះអាទិត្យធ្វើដំណើរវិលជំនី រួមទាំងព្រះអាទិត្យ និងផ្កាយដទៃទៀតផងដែរ"
+      },
+      {
+        "file": "km_04.wav",
+        "duration_s": 17.4,
+        "avg_ms": 543.27,
+        "best_ms": 495.14,
+        "rtf": 0.0312,
+        "ttft_ms": 121.79,
+        "resample_ms": 0.0,
+        "fbank_ms": 11.04,
+        "encoder_ms": 604.45,
+        "decoder_ms": 0.0,
+        "joiner_ms": 5.77,
+        "text": "លំហូរចរាចរណ៍គឺជាការសិក្សាទៅលើចលនារបស់អ្នកបើកបរ និងយានយន្តជាលក្ខណៈបុគ្គលម្នាក់ៗរវាងចំណុចពីរ និងអន្តរកម្មដែលពួកគេមានចំពោះគ្នាទៅវិញទៅមក"
+      },
+      {
+        "file": "km_05.wav",
+        "duration_s": 18.36,
+        "avg_ms": 602.08,
+        "best_ms": 571.33,
+        "rtf": 0.0328,
+        "ttft_ms": 132.35,
+        "resample_ms": 0.0,
+        "fbank_ms": 9.72,
+        "encoder_ms": 622.28,
+        "decoder_ms": 0.0,
+        "joiner_ms": 5.91,
+        "text": "ទីក្រុងនេះក៏ជាមូលដ្ឋានដើម្បីឡើងភ្នំភ្លើង និរ៉ាគនគោ រួមជាមួយនឹងការតាម ontent golara ដែលមានតម្លៃធំបំផុតនៅអាហ្វ្រិក"
+      },
+      {
+        "file": "km_long.wav",
+        "duration_s": 34.14,
+        "avg_ms": 1147.58,
+        "best_ms": 1141.58,
+        "rtf": 0.0336,
+        "ttft_ms": 42.37,
+        "resample_ms": 0.0,
+        "fbank_ms": 18.36,
+        "encoder_ms": 1116.91,
+        "decoder_ms": 0.0,
+        "joiner_ms": 11.02,
+        "text": "សំណើមនៅលើដៃរបស់អ្នកនឹងមានប្រតិកម្មជាមួយនឹងស្រទាប់ខាងក្រៅ ដែលនឹងអាចដឹងជាមុនបាន រួចបង្កើតជាសំបកមួយប្រភេទជាលទ្ធផលអ្នកសម្តែងបានជក់បុរីកញ្ឆានៅលើឆាត ហើយរោងល្ខោននេះផ្ទាល់កំពុងតែលើកទឹកចិត្តឱ្យទស្សនិកជនចូលរួមមនុស្សមួយចំនួនគិតថា កុំនិយាយត្រូវ ប៉ុន្តែបើដូចជាជឿថាក៏និយាយមិនត្រូវទេ គាត់ថាប្រព័ន្ធព្រះអាទិត្យធ្វើដំណើរវិលជុំវិញផែនដី រួមទាំងព្រះអាទិត្យ និងផ្កាយដទៃទៀតផងដែរ"
+      },
+      {
+        "file": "mixed_01.wav",
+        "duration_s": 12.33,
+        "avg_ms": 419.55,
+        "best_ms": 412.24,
+        "rtf": 0.034,
+        "ttft_ms": 43.22,
+        "resample_ms": 0.0,
+        "fbank_ms": 6.77,
+        "encoder_ms": 400.74,
+        "decoder_ms": 0.0,
+        "joiner_ms": 3.92,
+        "text": "សំណើមនៅលើដៃរបស់អ្នកនឹងមានប្រតិកម្មជាមួយនឹងស្រទាប់ខាងក្រៅ ដែលនឹងអាចដឹងជាមុនបាន រួចបង្កើតជាសំបកមួយប្រភេទ these iserve outwitch indi"
+      }
+    ],
+    "exact_parity_vs_py": "12/13",
+    "km_cer_pct": 7.91,
+    "en_wer_pct": 61.8
+  },
+  "blood_int8_opt_b4_t1": {
+    "load_ms": 167.23,
+    "batch_size": 4,
+    "total_audio_s": 148.94,
+    "total_wall_s": 4.1841,
+    "overall_rtf": 0.0281,
+    "audio_s_per_wall_s": 35.6,
+    "cpu_utilization_pct": 99.96,
+    "peak_rss_mb": 128.89,
+    "items": [
+      {
+        "file": "en_01.wav",
+        "duration_s": 3.22,
+        "text": "seve outwitch of the"
+      },
+      {
+        "file": "en_02.wav",
+        "duration_s": 4.32,
+        "text": "many people don think about the mis innource because they have feathers and confly"
+      },
+      {
+        "file": "en_03.wav",
+        "duration_s": 4.8,
+        "text": "the night between one fifty and 20 copies were vein now known as then lap broadsides"
+      },
+      {
+        "file": "en_04.wav",
+        "duration_s": 5.72,
+        "text": "the internet comminds elements a both mass and an interpersonal communication"
+      },
+      {
+        "file": "en_05.wav",
+        "duration_s": 5.76,
+        "text": "the cabbage juis changes colour depending on how a static basic alklined the chemical is"
+      },
+      {
+        "file": "km_01.wav",
+        "duration_s": 8.76,
+        "text": "សំណើមនៅលើដៃរបស់អ្នកនឹងមានប្រតិកម្មជាមួយនឹងស្រទាប់ខាងក្រៅ ដែលនឹងអាចដឹងជាមុនបាន រួចបង្កើតជាសំបកមួយប្រភេទ"
+      },
+      {
+        "file": "km_01_48khz.wav",
+        "duration_s": 8.76,
+        "text": "សំណើមនៅលើដៃរបស់អ្នកនឹងមានប្រតិកម្មជាមួយនឹងស្រទាប់ខាងក្រៅ ដែលនឹងអាចដឹងជាមុនបាន រួចបង្កើតជាសំបកមួយប្រភេទ"
+      },
+      {
+        "file": "km_02.wav",
+        "duration_s": 9.66,
+        "text": "ជាលទ្ធផល អ្នកសម្តែងបានជួបបុរីកញ្ឆែនៅលើឆាក ហើយរងល្ខោននេះផ្ទាល់កំពុងតែលើកទឹកចិត្តឱ្យទស្សនិកជនចូលរួម"
+      },
+      {
+        "file": "km_03.wav",
+        "duration_s": 15.72,
+        "text": "មនុស្សមួយចំនួនគិតថា ក៏និយាយត្រូវ ប៉ុន្តែមនុស្សជាច្រើនជឿថាគាត់និយាយមិនត្រូវទេ គាត់ថាប្រព័ន្ធព្រះអាទិត្យធ្វើដំណើរវិលជំនី រួមទាំងព្រះអាទិត្យ និងផ្កាយដទៃទៀតផងដែរ"
+      },
+      {
+        "file": "km_04.wav",
+        "duration_s": 17.4,
+        "text": "លំហូរចរាចរណ៍គឺជាការសិក្សាទៅលើចលនារបស់អ្នកបើកបរ និងយានយន្តជាលក្ខណៈបុគ្គលម្នាក់ៗរវាងចំណុចពីរ និងអន្តរកម្មដែលពួកគេមានចំពោះគ្នាទៅវិញទៅមក"
+      },
+      {
+        "file": "km_05.wav",
+        "duration_s": 18.36,
+        "text": "ទីក្រុងនេះក៏ជាមូលដ្ឋានដើម្បីឡើងភ្នំភ្លើង និរ៉ាគនគោ រួមជាមួយនឹងការតាម ontent golara ដែលមានតម្លៃធំបំផុតនៅអាហ្វ្រិក"
+      },
+      {
+        "file": "km_long.wav",
+        "duration_s": 34.14,
+        "text": "សំណើមនៅលើដៃរបស់អ្នកនឹងមានប្រតិកម្មជាមួយនឹងស្រទាប់ខាងក្រៅ ដែលនឹងអាចដឹងជាមុនបាន រួចបង្កើតជាសំបកមួយប្រភេទជាលទ្ធផលអ្នកសម្តែងបានជក់បុរីកញ្ឆានៅលើឆាត ហើយរោងល្ខោននេះផ្ទាល់កំពុងតែលើកទឹកចិត្តឱ្យទស្សនិកជនចូលរួមមនុស្សមួយចំនួនគិតថា កុំនិយាយត្រូវ ប៉ុន្តែបើដូចជាជឿថាក៏និយាយមិនត្រូវទេ គាត់ថាប្រព័ន្ធព្រះអាទិត្យធ្វើដំណើរវិលជុំវិញផែនដី រួមទាំងព្រះអាទិត្យ និងផ្កាយដទៃទៀតផងដែរ"
+      },
+      {
+        "file": "mixed_01.wav",
+        "duration_s": 12.33,
+        "text": "សំណើមនៅលើដៃរបស់អ្នកនឹងមានប្រតិកម្មជាមួយនឹងស្រទាប់ខាងក្រៅ ដែលនឹងអាចដឹងជាមុនបាន រួចបង្កើតជាសំបកមួយប្រភេទ these iso outwitch indi"
+      }
+    ],
+    "exact_parity_vs_py": "9/13",
+    "km_cer_pct": 8.07,
+    "en_wer_pct": 64.04
+  },
+  "blood_int8_opt_b6_t1": {
+    "load_ms": 171.63,
+    "batch_size": 6,
+    "total_audio_s": 148.94,
+    "total_wall_s": 5.5351,
+    "overall_rtf": 0.0372,
+    "audio_s_per_wall_s": 26.91,
+    "cpu_utilization_pct": 99.94,
+    "peak_rss_mb": 141.95,
+    "items": [
+      {
+        "file": "en_01.wav",
+        "duration_s": 3.22,
+        "text": "seve outwitch of the"
+      },
+      {
+        "file": "en_02.wav",
+        "duration_s": 4.32,
+        "text": "many people don think about the mis innource because they have feathers and confly"
+      },
+      {
+        "file": "en_03.wav",
+        "duration_s": 4.8,
+        "text": "the night between one fifty and 200 copies were veined now known as then leproadsides"
+      },
+      {
+        "file": "en_04.wav",
+        "duration_s": 5.72,
+        "text": "the internet comminds elements a both mass and an interpersonal communication"
+      },
+      {
+        "file": "en_05.wav",
+        "duration_s": 5.76,
+        "text": "the cabbage juis changes colour depending on how a static basic alklined the chemical is"
+      },
+      {
+        "file": "km_01.wav",
+        "duration_s": 8.76,
+        "text": "សំណើមនៅលើដៃរបស់អ្នកនឹងមានប្រតិកម្មជាមួយនឹងស្រទាប់ខាងក្រៅ ដែលនឹងអាចដឹងជាមុនបាន រួចបង្កើតជាសំបកមួយប្រភេទ"
+      },
+      {
+        "file": "km_01_48khz.wav",
+        "duration_s": 8.76,
+        "text": "សំណើមនៅលើដៃរបស់អ្នកនឹងមានប្រតិកម្មជាមួយនឹងស្រទាប់ខាងក្រៅ ដែលនឹងអាចដឹងជាមុនបាន រួចបង្កើតជាសំបកមួយប្រភេទ"
+      },
+      {
+        "file": "km_02.wav",
+        "duration_s": 9.66,
+        "text": "ជាលទ្ធផល អ្នកសម្តែងបានជួបបារីកញ្ឆែនៅលើឆាក ហើយរងល្ខោននេះផ្ទាល់កំពុងតែលើកទឹកចិត្តឱ្យទស្សនិកជនចូលរួម"
+      },
+      {
+        "file": "km_03.wav",
+        "duration_s": 15.72,
+        "text": "មនុស្សមួយចំនួនគិតថា ក៏និយាយត្រូវ ប៉ុន្តែមនុស្សជាច្រើនជឿថាគាត់និយាយមិនត្រូវទេ គាត់ថាប្រព័ន្ធព្រះអាទិត្យធ្វើដំណើរវិលជំនី រួមទាំងព្រះអាទិត្យ និងផ្កាយដទៃទៀតផងដែរ"
+      },
+      {
+        "file": "km_04.wav",
+        "duration_s": 17.4,
+        "text": "លំហូរចរាចរណ៍គឺជាការសិក្សាទៅលើចលនារបស់អ្នកបើកបរ និងយានយន្តជាលក្ខណៈបុគ្គលម្នាក់ៗរវាងចំណុចពីរ និងអន្តរកម្មដែលពួកគេមានចំពោះគ្នាទៅវិញទៅមក"
+      },
+      {
+        "file": "km_05.wav",
+        "duration_s": 18.36,
+        "text": "ទីក្រុងនេះក៏ជាមូលដ្ឋានដើម្បីឡើងភ្នំភ្លើង នេរ៉ាកនគោ រួមជាមួយនឹងការតាម ontent golara ដែលមានតម្លៃធំបំផុតនៅអាហ្វ្រិក"
+      },
+      {
+        "file": "km_long.wav",
+        "duration_s": 34.14,
+        "text": "សំណើមនៅលើដៃរបស់អ្នកនឹងមានប្រតិកម្មជាមួយនឹងស្រទាប់ខាងក្រៅ ដែលនឹងអាចដឹងជាមុនបាន រួចបង្កើតជាសំបកមួយប្រភេទជាលទ្ធផលអ្នកសម្តែងបានជក់បុរីកញ្ឆានៅលើឆាត ហើយរោងល្ខោននេះផ្ទាល់កំពុងតែលើកទឹកចិត្តឱ្យទស្សនិកជនចូលរួមមនុស្សមួយចំនួនគិតថា កុំនិយាយត្រូវ ប៉ុន្តែបើដូចជាជឿថាក៏និយាយមិនត្រូវទេ គាត់ថាប្រព័ន្ធព្រះអាទិត្យធ្វើដំណើរវិលជំនី រួមទាំងព្រះអាទិត្យ និងផ្កាយដទៃទៀតផងដែរ"
+      },
+      {
+        "file": "mixed_01.wav",
+        "duration_s": 12.33,
+        "text": "សំណើមនៅលើដៃរបស់អ្នកនឹងមានប្រតិកម្មជាមួយនឹងស្រទាប់ខាងក្រៅ ដែលនឹងអាចដឹងជាមុនបាន រួចបង្កើតជាសំបកមួយប្រភេទ these iso outwitch indi"
+      }
+    ],
+    "exact_parity_vs_py": "9/13",
+    "km_cer_pct": null,
+    "en_wer_pct": null
+  },
+  "blood_int8_opt_2w_n1": {
+    "workers": 2,
+    "batch_size": 1,
+    "total_audio_s": 297.88,
+    "steady_wall_s": 5.4658,
+    "overall_rtf": 0.0183,
+    "audio_s_per_wall_s": 54.5,
+    "worker_rss_mb": 84.44,
+    "km_cer_pct": null,
+    "en_wer_pct": null
+  },
+  "blood_int8_opt_2w_b4": {
+    "workers": 2,
+    "batch_size": 4,
+    "total_audio_s": 297.88,
+    "steady_wall_s": 4.7329,
+    "overall_rtf": 0.0159,
+    "audio_s_per_wall_s": 62.94,
+    "worker_rss_mb": 128.82,
+    "km_cer_pct": null,
+    "en_wer_pct": null
+  }
+}

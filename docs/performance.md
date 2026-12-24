@@ -32,3 +32,43 @@
 4. **Why 1,000× End-to-End Is Bounded by Neural Compute**:
    - In `blood_int8_t1`, **96.3%** of warm runtime (`340.9 ms` of `353.9 ms` on `km_01_48khz.wav`) is inside ONNX Runtime's AVX2/AVX-512 `MatMulInteger` / `Conv` kernels in `encoder.int8.onnx`.
    - Non-neural preprocessing (resampling + fbank) achieved up to **566.6×** speedup (and can exceed 1,000× on higher-rate audio or wider SIMD). Pushing end-to-end beyond ~25–30× RT per core requires hardware acceleration (Apple Silicon CoreML / ANE, AVX-512 VNNI/AMX static INT8 quantization, or GPU batching) or a smaller distilled encoder.
+
+---
+
+## Phase 3+ Aggressive Optimization Pass (Milestone 4)
+
+### Bottleneck Analysis via ONNX Runtime Profiler
+
+Profiling `encoder.int8.onnx` with ORT's node-level profiler revealed that **79% of encoder wall time** was spent executing ~4,500 tiny shape-inference, slice, and elementwise nodes per chunk (`MatMulInteger` was only 11.0%, `Conv` 10.1%).
+
+### Optimizations Implemented & Retained
+
+1. **Offline Graph Simplification + ORT Pre-Optimization (`scripts/optimize_model.py`)**:
+   - Runs `onnxsim` (`ONNXSIM_FIXED_POINT_ITERS=300`) to fold dead shape/constant subgraphs:
+     - INT8 `N=1`: **8,021 -> 3,123 nodes** (`max_abs_diff = 0.00e+00`)
+     - INT8 dynamic `N`: **8,021 -> 4,728 nodes** (`max_abs_diff = 0.00e+00`)
+     - FP32 `N=1`: **7,167 -> 2,480 nodes** (`max_abs_diff = 1.09e-06`)
+   - Serializes `ORT_ENABLE_ALL` fused graphs (`encoder*.opt_n1.onnx`, `encoder*.opt_dyn.onnx`) and loads them with `ORT_DISABLE_ALL` at runtime.
+   - Cuts cold startup from **782 ms (Python INT8) / 299 ms (Milestone 2 Blood INT8)** down to **120.5 ms** (**6.49× faster than Python**), cuts Peak RSS to **84.2 MB** (**7.27× lower than Python INT8**), and lifts single-stream INT8 throughput from **22.36× RT -> 29.8× RT**.
+2. **Dynamic Multi-Stream Batched Encoder + Longest-First Slot Scheduler (`KiriOrtBatch` + `Recognizer.transcribe_batch_audio`)**:
+   - Preallocates ping-pong `[..., N, ...]` buffers across all 74 Zipformer state tensors (handling both axis-0 and axis-1 batch dimensions) with per-slot state reset (`kiri_ort_batch_reset_slot`).
+   - Schedules queued recordings longest-first in Blood so long recordings do not leave batch slots idle during tail drain, lifting single-core INT8 throughput to **35.6× RT** (`RTF 0.0281`) and FP32 throughput to **24.9× RT** with **13/13 exact transcript parity**.
+3. **Multi-Worker Horizontal Scaling**:
+   - Running 2 independent `t=1` workers with `--batch 4` on the 2-vCPU VM transcribes `297.88 s` of real speech in `4.733 s` (**62.9× RT**, `RTF 0.0159`) — **5.09× faster end-to-end than Python FP32 (`t=1`)** and **3.33× faster than Python INT8 (`t=1`)**.
+
+### Measured Milestone 4 End-to-End Results (148.94 s Corpus, 2-vCPU Intel Xeon 6985P-C)
+
+| Configuration | Cold Load | Wall (148.94 s) | RTF | Speed (× RT) | Peak RSS | Parity vs Python |
+|---|---:|---:|---:|---:|---:|---|
+| Python FP32 (`t=1`, baseline) | 761.9 ms | 12.060 s | 0.0810 | 12.35× | 484.0 MB | reference |
+| Python INT8 (`t=1`, baseline) | 782.0 ms | 7.885 s | 0.0529 | 18.89× | 612.2 MB | reference |
+| Blood FP32 `opt_n1` (`t=1`) | 296.9 ms | 10.356 s | 0.0695 | 14.4× | 178.5 MB | 13/13 exact |
+| Blood FP32 `opt_dyn` (`b=4, t=1`) | 320.3 ms | 5.988 s | 0.0402 | 24.9× | 205.0 MB | 13/13 exact |
+| Blood INT8 `opt_n1` (`t=1`) | **120.5 ms** | 4.993 s | 0.0335 | **29.8×** | **84.2 MB** | 12/13 exact |
+| Blood INT8 `opt_dyn` (`b=4, t=1`) | 167.2 ms | 4.184 s | 0.0281 | **35.6×** | 128.9 MB | 9/13 (DynQuant scale) |
+| Blood INT8 `opt_dyn` (`2w × b=4`) | 167.2 ms | **4.733 s** (297.9 s) | **0.0159** | **62.9×** | 128.8 MB/w | same |
+
+### Why 100× End-to-End Speedup Is Hardware-Bounded on 2 vCPUs
+
+- **Stage-level speedups already exceed 100×**: Polyphase resampling in Blood (`std.simd.f32x8`) is **566.6× faster** than Python (`2.21 ms` vs `1,252.1 ms`).
+- **End-to-end ceiling on 2 vCPUs**: On this 2-vCPU VM, Python FP32 already runs at `12.35× RT` (because ORT C++ kernels execute the Zipformer encoder in both Python and Blood). Reaching `100×` *over Python FP32* (`1,235× RT`, or `<0.26 ms` per 320 ms chunk) requires >40× more raw INT8/FP16 GEMM/Conv throughput than 2 CPU cores physically possess — achievable only by scaling across many CPU cores (e.g. 16-core Ryzen 7 7800X3D / i7-13700F or Apple M1 Max/M4 with CoreML/ANE) or a discrete CUDA/Metal GPU executing large concurrent batches.

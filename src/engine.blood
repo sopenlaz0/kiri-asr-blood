@@ -1,7 +1,8 @@
 // Reusable Kiri ASR native inference library in Blood.
 // Provides shared immutable Recognizer (model sessions + decoder cache) and
 // completely independent per-session Stream instances (resampler, online fbank,
-// preallocated ORT encoder state, greedy & modified beam search, endpoint detection).
+// preallocated ORT encoder state, greedy & modified beam search, endpoint detection),
+// plus dynamic multi-stream batched transcription (`transcribe_batch_audio`).
 
 const BLANK_ID: i64 = 0
 const FRAME_SECONDS: f64 = 0.04
@@ -27,6 +28,8 @@ pub struct RecognizerConfig {
     pub endpointing: bool       // default false
     pub endpoint_silence: f64   // default 1.2
     pub disable_spinning: bool  // default true (prevents ORT intra-op spin contention)
+    pub use_optimized: bool     // default true (prefer pre-optimized *.opt_*.onnx graphs)
+    pub dynamic_batch: bool     // default false (load dynamic-N encoder when batch > 1)
 }
 
 pub fn RecognizerConfig.default_for(model_dir: str) -> RecognizerConfig {
@@ -41,6 +44,8 @@ pub fn RecognizerConfig.default_for(model_dir: str) -> RecognizerConfig {
         endpointing: false
         endpoint_silence: 1.2
         disable_spinning: true
+        use_optimized: true
+        dynamic_batch: false
     }
 }
 
@@ -94,6 +99,33 @@ fn tokens_equal(a: [i64], b: [i64]) -> bool {
     true
 }
 
+fn best_hyp_index(hyps: [Hypothesis]) -> u64 {
+    let best: u64 = 0
+    let best_lp = hyps[0].log_prob
+    for i in 1..hyps.len() {
+        if hyps[i].log_prob > best_lp {
+            best_lp = hyps[i].log_prob
+            best = i
+        }
+    }
+    best
+}
+
+fn make_initial_hyps(context_size: u64) -> Vec<Hypothesis> {
+    let hyps = Vec.with_capacity<Hypothesis>(4)
+    let init_toks = Vec.with_capacity<i64>(context_size + 16)
+    for _ in 0..(context_size - 1) {
+        init_toks.push(-1)
+    }
+    init_toks.push(BLANK_ID)
+    hyps.push(Hypothesis {
+        tokens: move init_toks
+        log_prob: 0.0
+        trailing_blanks: 0
+    })
+    move hyps
+}
+
 pub struct Recognizer {
     priv env_h: u64
     priv model_h: u64
@@ -122,8 +154,36 @@ pub fn Recognizer.new(cfg: RecognizerConfig) -> Recognizer needs { std.sys.Fs, O
     if cfg.decoding_method != "greedy_search" && cfg.decoding_method != "modified_beam_search" {
         fail .InvalidConfig("decoding_method must be 'greedy_search' or 'modified_beam_search'")
     }
-    let suffix = if cfg.precision == "int8" { ".int8.onnx" } else { ".onnx" }
+    let prec = if cfg.precision == "int8" { ".int8" } else { "" }
+    let suffix = "$prec.onnx"
+
+    // Auto-select pre-optimized ONNX graph when available (0.00e+00 numerical diff on INT8).
     let enc_path = std.path.join(cfg.model_dir, "encoder$suffix")
+    let opt_lvl: i32 = if cfg.precision == "int8" { 0 } else { 99 }
+    if cfg.use_optimized {
+        if cfg.dynamic_batch {
+            let opt_dyn = std.path.join(cfg.model_dir, "encoder$prec.opt_dyn.onnx")
+            let sim_dyn = std.path.join(cfg.model_dir, "encoder$prec.sim_dyn.onnx")
+            if std.sys.Fs.exists(opt_dyn)? {
+                enc_path = opt_dyn
+                opt_lvl = 0
+            } else if std.sys.Fs.exists(sim_dyn)? {
+                enc_path = sim_dyn
+                opt_lvl = 99
+            }
+        } else {
+            let opt_n1 = std.path.join(cfg.model_dir, "encoder$prec.opt_n1.onnx")
+            let sim_n1 = std.path.join(cfg.model_dir, "encoder$prec.sim_n1.onnx")
+            if std.sys.Fs.exists(opt_n1)? {
+                enc_path = opt_n1
+                opt_lvl = 0
+            } else if std.sys.Fs.exists(sim_n1)? {
+                enc_path = sim_n1
+                opt_lvl = 99
+            }
+        }
+    }
+
     let dec_path = std.path.join(cfg.model_dir, "decoder$suffix")
     let join_path = std.path.join(cfg.model_dir, "joiner$suffix")
     let tok_path = std.path.join(cfg.model_dir, "tokens.txt")
@@ -154,8 +214,7 @@ pub fn Recognizer.new(cfg: RecognizerConfig) -> Recognizer needs { std.sys.Fs, O
         let c_enc = std.ffi.CStr.from_str(enc_path)?
         let c_dec = std.ffi.CStr.from_str(dec_path)?
         let c_join = std.ffi.CStr.from_str(join_path)?
-        let opt_lvl: i32 = if cfg.precision == "int8" { 0 } else { 99 }
-            Ort.model_load(env_h, c_enc, c_dec, c_join, cfg.num_threads, provider_id, spin_flag, opt_lvl)
+        Ort.model_load(env_h, c_enc, c_dec, c_join, cfg.num_threads, provider_id, spin_flag, opt_lvl)
     }
     if model_h == 0 {
         Ort.env_destroy(env_h)
@@ -206,7 +265,7 @@ pub fn Recognizer.create_stream(me: Recognizer) -> Stream needs { Ort } fails { 
         ort_stream: sh
         fbank: OnlineFbank.new()
         has_resampler: false
-            resampler: Resampler.new(SAMPLE_RATE, SAMPLE_RATE)
+        resampler: Resampler.new(SAMPLE_RATE, SAMPLE_RATE)
         resamp_tmp: Vec.with_capacity<f32>(4096)
         pending_frames: Vec.with_capacity<f32>(me.chunk_frames * NUM_MEL * 2)
         frame_head: 0
@@ -237,7 +296,6 @@ pub fn Recognizer.create_stream(me: Recognizer) -> Stream needs { Ort } fails { 
 }
 
 fn Recognizer.get_decoder_vec(mut me: Recognizer, mut s: Stream, tokens: [i64]) -> Vec<f32> needs { Ort } fails { AsrError } {
-    // Compute compact integer key for context_size == 2: (t0 + 1) * 1024 + (t1 + 1)
     let n = tokens.len()
     let t0 = tokens[n - 2]
     let t1 = tokens[n - 1]
@@ -262,6 +320,142 @@ fn Recognizer.get_decoder_vec(mut me: Recognizer, mut s: Stream, tokens: [i64]) 
     }
     me.dec_cache.insert(key, out.clone())
     move out
+}
+
+fn Recognizer.greedy_step_hyps(mut me: Recognizer, mut s: Stream, enc_slice: [f32], mut hyps: Vec<Hypothesis>) needs { Ort } fails { AsrError } {
+    let dec_v = me.get_decoder_vec(mut s, hyps[0].tokens.view_of())?
+    let t_start = std.perf.now_ns()
+    let rc = Ort.stream_join(
+        s.ort_stream,
+        enc_slice,
+        dec_v.view_of(),
+        1,
+        mut s.logits_buf.items.slice_mut(0, me.vocab_size)
+    )
+    s.ns_joiner += std.perf.now_ns() - t_start
+    s.join_calls += 1
+    if rc < 0 {
+        fail .InferenceFailed("joiner inference failed")
+    }
+    if me.blank_penalty != 0.0 {
+        s.logits_buf[0] = s.logits_buf[0] - me.blank_penalty
+    }
+    let best_y: i64 = 0
+    let best_v: f32 = s.logits_buf[0]
+    for y in 1..me.vocab_size {
+        let v = s.logits_buf[y]
+        if v > best_v {
+            best_v = v
+            best_y = y.to_i64()
+        }
+    }
+    if best_y == BLANK_ID {
+        hyps[0].trailing_blanks += 1
+    } else {
+        hyps[0].tokens.push(best_y)
+        hyps[0].trailing_blanks = 0
+    }
+}
+
+fn Recognizer.beam_step_hyps(mut me: Recognizer, mut s: Stream, enc_slice: [f32], mut hyps: Vec<Hypothesis>) needs { Ort } fails { AsrError } {
+    let num_h = hyps.len()
+    for h in 0..num_h {
+        let dv = me.get_decoder_vec(mut s, hyps[h].tokens.view_of())?
+        let base = h * me.joiner_dim
+        for d in 0..me.joiner_dim {
+            s.dec_batch_buf[base + d] = dv[d]
+        }
+    }
+    let t_start = std.perf.now_ns()
+    let dec_slice = s.dec_batch_buf.items.slice(0, num_h * me.joiner_dim)
+    let rc = Ort.stream_join(
+        s.ort_stream,
+        enc_slice,
+        dec_slice,
+        num_h.to_i32(),
+        mut s.logits_buf.items.slice_mut(0, num_h * me.vocab_size)
+    )
+    s.ns_joiner += std.perf.now_ns() - t_start
+    s.join_calls += 1
+    if rc < 0 {
+        fail .InferenceFailed("beam joiner inference failed")
+    }
+
+    let k_keep = me.max_active_paths
+    let top_score = Vec.filled<f32>(k_keep, -1e30)
+    let top_h = Vec.filled<u64>(k_keep, 0)
+    let top_y = Vec.filled<u64>(k_keep, 0)
+    let top_count: u64 = 0
+
+    for h in 0..num_h {
+        let base = h * me.vocab_size
+        if me.blank_penalty != 0.0 {
+            s.logits_buf[base] = s.logits_buf[base] - me.blank_penalty
+        }
+        let max_l = s.logits_buf[base]
+        for y in 1..me.vocab_size {
+            let lv = s.logits_buf[base + y]
+            if lv > max_l {
+                max_l = lv
+            }
+        }
+        let sum_exp: f64 = 0.0
+        for y in 0..me.vocab_size {
+            sum_exp += std.f64.exp((s.logits_buf[base + y] - max_l).to_f64())
+        }
+        let log_z = max_l + std.f64.ln(sum_exp).to_f32()
+        let prev_lp = hyps[h].log_prob
+
+        for y in 0..me.vocab_size {
+            let sc = prev_lp + (s.logits_buf[base + y] - log_z)
+            if top_count < k_keep || sc > top_score[k_keep - 1] {
+                let pos = if top_count < k_keep { top_count } else { k_keep - 1 }
+                if top_count < k_keep {
+                    top_count += 1
+                }
+                while pos > 0 && sc > top_score[pos - 1] {
+                    top_score[pos] = top_score[pos - 1]
+                    top_h[pos] = top_h[pos - 1]
+                    top_y[pos] = top_y[pos - 1]
+                    pos -= 1
+                }
+                top_score[pos] = sc
+                top_h[pos] = h
+                top_y[pos] = y
+            }
+        }
+    }
+
+    let next_hyps = Vec.with_capacity<Hypothesis>(top_count)
+    for i in 0..top_count {
+        let h = top_h[i]
+        let y = top_y[i].to_i64()
+        let sc = top_score[i]
+        let toks = hyps[h].tokens.clone()
+        let trailing = if y == BLANK_ID { hyps[h].trailing_blanks + 1 } else { 0 }
+        if y != BLANK_ID {
+            toks.push(y)
+        }
+        let merged = false
+        for m in 0..next_hyps.len() {
+            if tokens_equal(next_hyps[m].tokens.view_of(), toks.view_of()) {
+                next_hyps[m].log_prob = log_add_exp(next_hyps[m].log_prob, sc)
+                if trailing < next_hyps[m].trailing_blanks {
+                    next_hyps[m].trailing_blanks = trailing
+                }
+                merged = true
+                break
+            }
+        }
+        if !merged {
+            next_hyps.push(Hypothesis {
+                tokens: move toks
+                log_prob: sc
+                trailing_blanks: trailing
+            })
+        }
+    }
+    hyps = move next_hyps
 }
 
 fn Recognizer.greedy_step(mut me: Recognizer, mut s: Stream, frame_off: u64) needs { Ort } fails { AsrError } {
@@ -301,109 +495,10 @@ fn Recognizer.greedy_step(mut me: Recognizer, mut s: Stream, frame_off: u64) nee
 }
 
 fn Recognizer.beam_step(mut me: Recognizer, mut s: Stream, frame_off: u64) needs { Ort } fails { AsrError } {
-    let num_h = s.hyps.len()
-    // Fill dec_batch_buf with decoder vectors for each active hypothesis
-    for h in 0..num_h {
-        let dv = me.get_decoder_vec(mut s, s.hyps[h].tokens.view_of())?
-        let base = h * me.joiner_dim
-        for d in 0..me.joiner_dim {
-            s.dec_batch_buf[base + d] = dv[d]
-        }
-    }
-    let t_start = std.perf.now_ns()
     let enc_slice = s.enc_out_buf.items.slice(frame_off, frame_off + me.joiner_dim)
-    let dec_slice = s.dec_batch_buf.items.slice(0, num_h * me.joiner_dim)
-    let rc = Ort.stream_join(
-        s.ort_stream,
-        enc_slice,
-        dec_slice,
-        num_h.to_i32(),
-        mut s.logits_buf.items.slice_mut(0, num_h * me.vocab_size)
-    )
-    s.ns_joiner += std.perf.now_ns() - t_start
-    s.join_calls += 1
-    if rc < 0 {
-        fail .InferenceFailed("beam joiner inference failed")
-    }
-
-    // Compute log_softmax per hypothesis + accumulate top-K candidates
-    let k_keep = me.max_active_paths
-    let top_score = Vec.filled<f32>(k_keep, -1e30)
-    let top_h = Vec.filled<u64>(k_keep, 0)
-    let top_y = Vec.filled<u64>(k_keep, 0)
-    let top_count: u64 = 0
-
-    for h in 0..num_h {
-        let base = h * me.vocab_size
-        if me.blank_penalty != 0.0 {
-            s.logits_buf[base] = s.logits_buf[base] - me.blank_penalty
-        }
-        let max_l = s.logits_buf[base]
-        for y in 1..me.vocab_size {
-            let lv = s.logits_buf[base + y]
-            if lv > max_l {
-                max_l = lv
-            }
-        }
-        let sum_exp: f64 = 0.0
-        for y in 0..me.vocab_size {
-            sum_exp += std.f64.exp((s.logits_buf[base + y] - max_l).to_f64())
-        }
-        let log_z = max_l + std.f64.ln(sum_exp).to_f32()
-        let prev_lp = s.hyps[h].log_prob
-
-        for y in 0..me.vocab_size {
-            let sc = prev_lp + (s.logits_buf[base + y] - log_z)
-            // Maintain sorted top-k_keep candidates
-            if top_count < k_keep || sc > top_score[k_keep - 1] {
-                let pos = if top_count < k_keep { top_count } else { k_keep - 1 }
-                if top_count < k_keep {
-                    top_count += 1
-                }
-                while pos > 0 && sc > top_score[pos - 1] {
-                    top_score[pos] = top_score[pos - 1]
-                    top_h[pos] = top_h[pos - 1]
-                    top_y[pos] = top_y[pos - 1]
-                    pos -= 1
-                }
-                top_score[pos] = sc
-                top_h[pos] = h
-                top_y[pos] = y
-            }
-        }
-    }
-
-    // Build next hypotheses, merging identical token sequences via logaddexp
-    let next_hyps = Vec.with_capacity<Hypothesis>(top_count)
-    for i in 0..top_count {
-        let h = top_h[i]
-        let y = top_y[i].to_i64()
-        let sc = top_score[i]
-        let toks = s.hyps[h].tokens.clone()
-        let trailing = if y == BLANK_ID { s.hyps[h].trailing_blanks + 1 } else { 0 }
-        if y != BLANK_ID {
-            toks.push(y)
-        }
-        let merged = false
-        for m in 0..next_hyps.len() {
-            if tokens_equal(next_hyps[m].tokens.view_of(), toks.view_of()) {
-                next_hyps[m].log_prob = log_add_exp(next_hyps[m].log_prob, sc)
-                if trailing < next_hyps[m].trailing_blanks {
-                    next_hyps[m].trailing_blanks = trailing
-                }
-                merged = true
-                break
-            }
-        }
-        if !merged {
-            next_hyps.push(Hypothesis {
-                tokens: move toks
-                log_prob: sc
-                trailing_blanks: trailing
-            })
-        }
-    }
-    s.hyps = move next_hyps
+    let hyps = s.hyps.clone()
+    me.beam_step_hyps(mut s, enc_slice, mut hyps)?
+    s.hyps = move hyps
 }
 
 fn Recognizer.decode_ready_chunks(mut me: Recognizer, mut s: Stream) needs { Ort } fails { AsrError } {
@@ -437,7 +532,6 @@ fn Recognizer.decode_ready_chunks(mut me: Recognizer, mut s: Stream) needs { Ort
         }
     }
 
-    // Compact pending_frames periodically
     if s.frame_head >= 64 {
         let rem_elems = s.pending_frames.len() - s.frame_head * NUM_MEL
         let base = s.frame_head * NUM_MEL
@@ -448,7 +542,6 @@ fn Recognizer.decode_ready_chunks(mut me: Recognizer, mut s: Stream) needs { Ort
         s.frame_head = 0
     }
 
-    // Endpoint detection
     if me.endpointing && me.is_endpoint(s) {
         let txt = me.partial_text(s)
         if !txt.is_empty() {
@@ -577,7 +670,7 @@ pub fn Recognizer.transcribe_samples(mut me: Recognizer, samples: [f32], sample_
     let s = me.create_stream()?
     defer { s.destroy() }
 
-    let step = sample_rate // 1.0s chunks matching reference
+    let step = sample_rate
     let pos: u64 = 0
     while pos < samples.len() {
         let end = if pos + step < samples.len() { pos + step } else { samples.len() }
@@ -620,6 +713,219 @@ pub fn Recognizer.transcribe_file(mut me: Recognizer, path: str) -> TranscribeRe
     me.transcribe_samples(wav.samples.view_of(), wav.sample_rate.to_u64())?
 }
 
+// Dynamic multi-stream batched transcription.
+// Schedules N concurrent independent streams through a single batched ONNX encoder
+// call per chunk (`[N, 45, 80]`), immediately swapping in newly queued items as soon
+// as any slot finishes so hardware utilization stays saturated.
+pub fn Recognizer.transcribe_batch_audio(mut me: Recognizer, items: [WavAudio], batch_size: u64) -> Vec<TranscribeResult> needs { Ort } fails { AsrError } {
+    let n_items = items.len()
+    let results = Vec.with_capacity<TranscribeResult>(n_items)
+    if n_items == 0 {
+        return move results
+    }
+    let n_slots: u64 = if batch_size < 1 { 1 } else if batch_size > n_items { n_items } else if batch_size > 64 { 64 } else { batch_size }
+    let t_all0 = std.perf.now_ns()
+
+    // 1. Pre-extract fbank features (with resampling + tail padding) for all items
+    let all_feats = Vec.with_capacity<Vec<f32>>(n_items)
+    let all_nframes = Vec.with_capacity<u64>(n_items)
+    let all_durs = Vec.with_capacity<f64>(n_items)
+    let min_tail = me.chunk_frames.to_f64() * 0.01 + 0.21
+    let tail_s = if TAIL_PADDING_S > min_tail { TAIL_PADDING_S } else { min_tail }
+    let ns_resamp_total: u64 = 0
+    let ns_fbank_total: u64 = 0
+
+    for idx in 0..n_items {
+        let sr = items[idx].sample_rate.to_u64()
+        let dur_s = items[idx].samples.len().to_f64() / sr.to_f64()
+        all_durs.push(dur_s)
+        let tail_n = (tail_s * sr.to_f64()).to_u64()
+        let zeros = Vec.filled<f32>(tail_n, 0.0)
+        let fb = OnlineFbank.new()
+        let feats = Vec.with_capacity<f32>((dur_s * 110.0).to_u64() * NUM_MEL + me.chunk_frames * NUM_MEL)
+
+        if sr == SAMPLE_RATE {
+            let tf = std.perf.now_ns()
+            fb.feed(me.fbank_tables, items[idx].samples.view_of(), mut feats)
+            fb.feed(me.fbank_tables, zeros.view_of(), mut feats)
+            fb.flush(me.fbank_tables, mut feats)
+            ns_fbank_total += std.perf.now_ns() - tf
+        } else {
+            let tr = std.perf.now_ns()
+            let resamp = Resampler.new(sr, SAMPLE_RATE)
+            let tmp = Vec.with_capacity<f32>(items[idx].samples.len() / 2 + 4096)
+            resamp.feed(items[idx].samples.view_of(), mut tmp)
+            resamp.feed(zeros.view_of(), mut tmp)
+            resamp.flush(mut tmp)
+            ns_resamp_total += std.perf.now_ns() - tr
+            let tf = std.perf.now_ns()
+            fb.feed(me.fbank_tables, tmp.view_of(), mut feats)
+            fb.flush(me.fbank_tables, mut feats)
+            ns_fbank_total += std.perf.now_ns() - tf
+        }
+        let nf = feats.len() / NUM_MEL
+        all_nframes.push(nf)
+        all_feats.push(move feats)
+    }
+
+    // 2. Allocate batched ORT encoder + shared helper stream for decoder/joiner
+    let batch_h = Ort.batch_create(me.model_h, n_slots.to_i32())
+    if batch_h == 0 {
+        fail .InitFailed("failed to allocate batched ORT encoder")
+    }
+    defer { Ort.batch_destroy(batch_h) }
+
+    let dec_s = me.create_stream()?
+    defer { dec_s.destroy() }
+
+    let chunk_elems = me.chunk_frames * NUM_MEL
+    let out_per_slot = me.enc_out_frames * me.joiner_dim
+    let batch_x = Vec.filled<f32>(n_slots * chunk_elems, 0.0)
+    let batch_out = Vec.filled<f32>(n_slots * out_per_slot, 0.0)
+
+    // Pre-allocate result text storage in input order
+    let out_texts = Vec.with_capacity<str>(n_items)
+    for _ in 0..n_items {
+        out_texts.push("")
+    }
+
+    // Build longest-first dispatch order (minimizes tail-padding across mixed durations)
+    let order = Vec.with_capacity<u64>(n_items)
+    for idx in 0..n_items {
+        order.push(idx)
+    }
+    for i in 1..n_items {
+        let key = order[i]
+        let key_nf = all_nframes[key]
+        let j = i
+        while j > 0 && all_nframes[order[j - 1]] < key_nf {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[j] = key
+    }
+
+    // Slot scheduler state
+    let slot_item = Vec.filled<i64>(n_slots, -1)
+    let slot_head = Vec.filled<u64>(n_slots, 0)
+    let slot_hyps = Vec.with_capacity<Vec<Hypothesis>>(n_slots)
+    let next_pos: u64 = 0
+    let active_count: u64 = 0
+
+    for s in 0..n_slots {
+        slot_hyps.push(make_initial_hyps(me.context_size))
+        while next_pos < n_items && all_nframes[order[next_pos]] < me.chunk_frames {
+            next_pos += 1
+        }
+        if next_pos < n_items {
+            slot_item[s] = order[next_pos].to_i64()
+            slot_head[s] = 0
+            next_pos += 1
+            active_count += 1
+        }
+    }
+
+    let ns_enc_total: u64 = 0
+    let enc_batches: u64 = 0
+
+    while active_count > 0 {
+        // Pack active slots into batch_x
+        for s in 0..n_slots {
+            let dst_base = s * chunk_elems
+            let it = slot_item[s]
+            if it >= 0 {
+                let uidx = it.to_u64()
+                let src_base = slot_head[s] * NUM_MEL
+                for k in 0..chunk_elems {
+                    batch_x[dst_base + k] = all_feats[uidx][src_base + k]
+                }
+            } else {
+                for k in 0..chunk_elems {
+                    batch_x[dst_base + k] = 0.0
+                }
+            }
+        }
+
+        // Execute batched encoder
+        let t_enc = std.perf.now_ns()
+        let rc = Ort.batch_encode_chunk(
+            batch_h,
+            batch_x.view_of(),
+            mut batch_out.items.slice_mut(0, n_slots * out_per_slot)
+        )
+        ns_enc_total += std.perf.now_ns() - t_enc
+        enc_batches += 1
+        if rc < 0 {
+            fail .InferenceFailed("batched encoder inference failed")
+        }
+        let n_out = rc.to_u64()
+
+        // Decode emitted frames for each active slot & refill finished slots
+        for s in 0..n_slots {
+            let it = slot_item[s]
+            if it < 0 {
+                continue
+            }
+            let uidx = it.to_u64()
+            let slot_out_base = s * out_per_slot
+            for fi in 0..n_out {
+                let off = slot_out_base + fi * me.joiner_dim
+                let enc_slice = batch_out.items.slice(off, off + me.joiner_dim)
+                if me.decoding_method == "greedy_search" {
+                    me.greedy_step_hyps(mut dec_s, enc_slice, mut slot_hyps[s])?
+                } else {
+                    me.beam_step_hyps(mut dec_s, enc_slice, mut slot_hyps[s])?
+                }
+            }
+            slot_head[s] += me.chunk_shift
+
+            if all_nframes[uidx] - slot_head[s] < me.chunk_frames {
+                let bidx = best_hyp_index(slot_hyps[s].view_of())
+                out_texts[uidx] = me.vocab.decode(slot_hyps[s][bidx].tokens.view_of(), me.context_size)
+                while next_pos < n_items && all_nframes[order[next_pos]] < me.chunk_frames {
+                    next_pos += 1
+                }
+                if next_pos < n_items {
+                    slot_item[s] = order[next_pos].to_i64()
+                    slot_head[s] = 0
+                    slot_hyps[s] = make_initial_hyps(me.context_size)
+                    Ort.batch_reset_slot(batch_h, s.to_i32())
+                    next_pos += 1
+                } else {
+                    slot_item[s] = -1
+                    active_count -= 1
+                }
+            }
+        }
+    }
+
+    let elapsed_total_s = (std.perf.now_ns() - t_all0).to_f64() / 1e9
+    let share_s = elapsed_total_s / n_items.to_f64()
+    let nf_items = n_items.to_f64()
+    for idx in 0..n_items {
+        let dur_s = all_durs[idx]
+        let rtf = if dur_s > 0.0 { share_s / dur_s } else { 0.0 }
+        results.push(TranscribeResult {
+            text: out_texts[idx].clone()
+            duration_s: dur_s
+            elapsed_s: share_s
+            rtf: rtf
+            segments: Vec.new<Segment>()
+            profile: StageProfile {
+                resample_ms: (ns_resamp_total.to_f64() / 1e6) / nf_items
+                fbank_ms: (ns_fbank_total.to_f64() / 1e6) / nf_items
+                encoder_ms: (ns_enc_total.to_f64() / 1e6) / nf_items
+                decoder_ms: (dec_s.ns_decoder.to_f64() / 1e6) / nf_items
+                joiner_ms: (dec_s.ns_joiner.to_f64() / 1e6) / nf_items
+                enc_calls: enc_batches
+                dec_calls: dec_s.dec_calls
+                join_calls: dec_s.join_calls
+            }
+        })
+    }
+    move results
+}
+
 pub struct Stream {
     priv ort_stream: u64
     priv fbank: OnlineFbank
@@ -652,30 +958,12 @@ pub struct Stream {
 }
 
 pub fn Stream.reset_decoding(mut me: Stream, context_size: u64) {
-    me.hyps.clear()
-    let init_toks = Vec.with_capacity<i64>(context_size + 16)
-    for _ in 0..(context_size - 1) {
-        init_toks.push(-1)
-    }
-    init_toks.push(BLANK_ID)
-    me.hyps.push(Hypothesis {
-        tokens: move init_toks
-        log_prob: 0.0
-        trailing_blanks: 0
-    })
+    me.hyps = make_initial_hyps(context_size)
     me.frames_decoded = 0
 }
 
 pub fn Stream.best_hyp_idx(me: Stream) -> u64 {
-    let best: u64 = 0
-    let best_lp = me.hyps[0].log_prob
-    for i in 1..me.hyps.len() {
-        if me.hyps[i].log_prob > best_lp {
-            best_lp = me.hyps[i].log_prob
-            best = i
-        }
-    }
-    best
+    best_hyp_index(me.hyps.view_of())
 }
 
 pub fn Stream.destroy(move me: Stream) needs { Ort } {
