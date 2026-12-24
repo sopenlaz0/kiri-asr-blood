@@ -1,0 +1,746 @@
+{
+  "cold_start": {
+    "fp32": {
+      "process_startup_plus_load_ms": 761.94,
+      "import_plus_load_ms": 690.55
+    },
+    "int8": {
+      "process_startup_plus_load_ms": 782.02,
+      "import_plus_load_ms": 714.21
+    }
+  },
+  "runs": {
+    "python_fp32_t1": {
+      "stage_profile": {
+        "km_01.wav": {
+          "load_ms": 1.171,
+          "resample_ms": 0.0,
+          "fbank_ms": 18.029,
+          "encoder_ms": 720.253,
+          "decoder_ms": 6.685,
+          "joiner_ms": 12.685,
+          "enc_calls": 29,
+          "dec_calls": 43,
+          "join_calls": 232
+        },
+        "km_01_48khz.wav": {
+          "load_ms": 3.055,
+          "resample_ms": 1252.107,
+          "fbank_ms": 14.573,
+          "encoder_ms": 743.375,
+          "decoder_ms": 6.523,
+          "joiner_ms": 12.397,
+          "enc_calls": 29,
+          "dec_calls": 43,
+          "join_calls": 232
+        }
+      },
+      "total_audio_s": 148.94,
+      "total_wall_s": 12.058,
+      "overall_rtf": 0.081,
+      "audio_s_per_wall_s": 12.35,
+      "cpu_utilization_pct": 196.4,
+      "p50_ms": 827.97,
+      "p95_ms": 2603.53,
+      "p99_ms": 2658.43,
+      "peak_rss_mb": 483.99,
+      "avg_km_cer": 5.63,
+      "avg_en_cer": 32.96,
+      "avg_en_wer": 48.91,
+      "items": [
+        {
+          "file": "km_01.wav",
+          "lang": "km",
+          "duration_s": 8.76,
+          "latency_ms": 749.83,
+          "rtf": 0.0856,
+          "ttft_ms": 109.35,
+          "cer": 0.0,
+          "wer": null,
+          "text": "សំណើមនៅលើដៃរបស់អ្នកនឹងមានប្រតិកម្មជាមួយនឹងស្រទាប់ខាងក្រៅ ដែលនឹងអាចដឹងជាមុនបាន រួចបង្កើតជាសំបកមួយប្រភេទ"
+        },
+        {
+          "file": "km_02.wav",
+          "lang": "km",
+          "duration_s": 9.66,
+          "latency_ms": 827.97,
+          "rtf": 0.0857,
+          "ttft_ms": 142.62,
+          "cer": 7.29,
+          "wer": null,
+          "text": "ជាលទ្ធផល អ្នកសម្តែងបានជួបបុរីកញ្ឆែនៅលើឆាក ហើយរងល្ខោននេះផ្ទាល់កំពុងតែលើកទឹកចិត្តឱ្យទស្សនិកជនចូលរួម"
+        },
+        {
+          "file": "km_03.wav",
+          "lang": "km",
+          "duration_s": 15.72,
+          "latency_ms": 1288.4,
+          "rtf": 0.082,
+          "ttft_ms": 185.66,
+          "cer": 6.83,
+          "wer": null,
+          "text": "មនុស្សមួយចំនួនគិតថា ក៏និយាយត្រូវ ប៉ុន្តែមនុស្សជាច្រើនជឿថាគាត់និយាយមិនត្រូវទេ គាត់ថាប្រព័ន្ធព្រះអាទិត្យធ្វើដំណើរវិលជំនី រួមទាំងព្រះអាទិត្យ និងផ្កាយដទៃទៀតផងដែរ"
+        },
+        {
+          "file": "km_04.wav",
+          "lang": "km",
+          "duration_s": 17.4,
+          "latency_ms": 1325.93,
+          "rtf": 0.0762,
+          "ttft_ms": 261.16,
+          "cer": 0.0,
+          "wer": null,
+          "text": "លំហូរចរាចរណ៍គឺជាការសិក្សាទៅលើចលនារបស់អ្នកបើកបរ និងយានយន្តជាលក្ខណៈបុគ្គលម្នាក់ៗរវាងចំណុចពីរ និងអន្តរកម្មដែលពួកគេមានចំពោះគ្នាទៅវិញទៅមក"
+        },
+        {
+          "file": "km_05.wav",
+          "lang": "km",
+          "duration_s": 18.36,
+          "latency_ms": 1353.35,
+          "rtf": 0.0737,
+          "ttft_ms": 284.34,
+          "cer": 19.64,
+          "wer": null,
+          "text": "ទីក្រុងនេះក៏ជាមូលដ្ឋានដើម្បីឡើងភ្នំភ្លើង នេរ៉ាកនគោ រួមជាមួយនឹងការតាម ontent golara ដែលមានតម្លៃធំបំផុតនៅអាហ្វ្រិក"
+        },
+        {
+          "file": "en_01.wav",
+          "lang": "en",
+          "duration_s": 3.215,
+          "latency_ms": 250.68,
+          "rtf": 0.078,
+          "ttft_ms": 115.31,
+          "cer": 90.34,
+          "wer": 97.06,
+          "text": "seve outwitch of the"
+        },
+        {
+          "file": "en_02.wav",
+          "lang": "en",
+          "duration_s": 4.32,
+          "latency_ms": 323.63,
+          "rtf": 0.0749,
+          "ttft_ms": 49.15,
+          "cer": 12.68,
+          "wer": 37.5,
+          "text": "many people don think about the mis innource because they have feathers and confly"
+        },
+        {
+          "file": "en_03.wav",
+          "lang": "en",
+          "duration_s": 4.8,
+          "latency_ms": 380.25,
+          "rtf": 0.0792,
+          "ttft_ms": 23.59,
+          "cer": 38.03,
+          "wer": 46.67,
+          "text": "the night between one fifty and 20 copies were veined now known as then leprodsides"
+        },
+        {
+          "file": "en_04.wav",
+          "lang": "en",
+          "duration_s": 5.72,
+          "latency_ms": 448.83,
+          "rtf": 0.0785,
+          "ttft_ms": 97.48,
+          "cer": 9.09,
+          "wer": 30.0,
+          "text": "the internet comminds elements a both mass and an interpersonal communication"
+        },
+        {
+          "file": "en_05.wav",
+          "lang": "en",
+          "duration_s": 5.76,
+          "latency_ms": 463.29,
+          "rtf": 0.0804,
+          "ttft_ms": 26.15,
+          "cer": 14.67,
+          "wer": 33.33,
+          "text": "the cabbage juis changes colour depending on how a static basic alklined the chemical is"
+        },
+        {
+          "file": "mixed_01.wav",
+          "lang": "mixed",
+          "duration_s": 12.325,
+          "latency_ms": 994.42,
+          "rtf": 0.0807,
+          "ttft_ms": 106.49,
+          "cer": 51.02,
+          "wer": null,
+          "text": "សំណើមនៅលើដៃរបស់អ្នកនឹងមានប្រតិកម្មជាមួយនឹងស្រទាប់ខាងក្រៅ ដែលនឹងអាចដឹងជាមុនបាន រួចបង្កើតជាសំបកមួយប្រភេទ these iserve outwitch indi"
+        },
+        {
+          "file": "km_01_48khz.wav",
+          "lang": "km",
+          "duration_s": 8.76,
+          "latency_ms": 1021.7,
+          "rtf": 0.1166,
+          "ttft_ms": 133.53,
+          "cer": 0.0,
+          "wer": null,
+          "text": "សំណើមនៅលើដៃរបស់អ្នកនឹងមានប្រតិកម្មជាមួយនឹងស្រទាប់ខាងក្រៅ ដែលនឹងអាចដឹងជាមុនបាន រួចបង្កើតជាសំបកមួយប្រភេទ"
+        },
+        {
+          "file": "km_long.wav",
+          "lang": "km",
+          "duration_s": 34.14,
+          "latency_ms": 2629.71,
+          "rtf": 0.077,
+          "ttft_ms": 92.2,
+          "cer": 6.44,
+          "wer": null,
+          "text": "សំណើមនៅលើដៃរបស់អ្នកនឹងមានប្រតិកម្មជាមួយនឹងស្រទាប់ខាងក្រៅ ដែលនឹងអាចដឹងជាមុនបាន រួចបង្កើតជាសំបកមួយប្រភេទជាលទ្ធផលអ្នកសម្តែងបានជក់បុរីកញ្ឆានៅលើឆាត ហើយរោងល្ខោននេះផ្ទាល់កំពុងតែលើកទឹកចិត្តឱ្យទស្សនិកជនចូលរួមមនុស្សមួយចំនួនគិតថា កុំនិយាយត្រូវ ប៉ុន្តែបើដូចជាជឿថាក៏និយាយមិនត្រូវទេ គាត់ថាប្រព័ន្ធព្រះអាទិត្យធ្វើដំណើរវិលជុំវិញផែនដី រួមទាំងព្រះអាទិត្យ និងផ្កាយដទៃទៀតផងដែរ"
+        }
+      ]
+    },
+    "python_fp32_t2": {
+      "stage_profile": {
+        "km_01.wav": {
+          "load_ms": 3.431,
+          "resample_ms": 0.0,
+          "fbank_ms": 47.99,
+          "encoder_ms": 1907.228,
+          "decoder_ms": 15.75,
+          "joiner_ms": 24.728,
+          "enc_calls": 29,
+          "dec_calls": 43,
+          "join_calls": 232
+        },
+        "km_01_48khz.wav": {
+          "load_ms": 7.045,
+          "resample_ms": 1569.526,
+          "fbank_ms": 19.88,
+          "encoder_ms": 1718.056,
+          "decoder_ms": 12.254,
+          "joiner_ms": 34.488,
+          "enc_calls": 29,
+          "dec_calls": 43,
+          "join_calls": 232
+        }
+      },
+      "total_audio_s": 148.94,
+      "total_wall_s": 25.9337,
+      "overall_rtf": 0.1741,
+      "audio_s_per_wall_s": 5.74,
+      "cpu_utilization_pct": 198.6,
+      "p50_ms": 1744.08,
+      "p95_ms": 4802.95,
+      "p99_ms": 5778.3,
+      "peak_rss_mb": 612.23,
+      "avg_km_cer": 5.63,
+      "avg_en_cer": 32.96,
+      "avg_en_wer": 48.91,
+      "items": [
+        {
+          "file": "km_01.wav",
+          "lang": "km",
+          "duration_s": 8.76,
+          "latency_ms": 1567.06,
+          "rtf": 0.1789,
+          "ttft_ms": 178.2,
+          "cer": 0.0,
+          "wer": null,
+          "text": "សំណើមនៅលើដៃរបស់អ្នកនឹងមានប្រតិកម្មជាមួយនឹងស្រទាប់ខាងក្រៅ ដែលនឹងអាចដឹងជាមុនបាន រួចបង្កើតជាសំបកមួយប្រភេទ"
+        },
+        {
+          "file": "km_02.wav",
+          "lang": "km",
+          "duration_s": 9.66,
+          "latency_ms": 1874.14,
+          "rtf": 0.194,
+          "ttft_ms": 169.34,
+          "cer": 7.29,
+          "wer": null,
+          "text": "ជាលទ្ធផល អ្នកសម្តែងបានជួបបុរីកញ្ឆែនៅលើឆាក ហើយរងល្ខោននេះផ្ទាល់កំពុងតែលើកទឹកចិត្តឱ្យទស្សនិកជនចូលរួម"
+        },
+        {
+          "file": "km_03.wav",
+          "lang": "km",
+          "duration_s": 15.72,
+          "latency_ms": 2586.46,
+          "rtf": 0.1645,
+          "ttft_ms": 251.35,
+          "cer": 6.83,
+          "wer": null,
+          "text": "មនុស្សមួយចំនួនគិតថា ក៏និយាយត្រូវ ប៉ុន្តែមនុស្សជាច្រើនជឿថាគាត់និយាយមិនត្រូវទេ គាត់ថាប្រព័ន្ធព្រះអាទិត្យធ្វើដំណើរវិលជំនី រួមទាំងព្រះអាទិត្យ និងផ្កាយដទៃទៀតផងដែរ"
+        },
+        {
+          "file": "km_04.wav",
+          "lang": "km",
+          "duration_s": 17.4,
+          "latency_ms": 3023.96,
+          "rtf": 0.1738,
+          "ttft_ms": 648.32,
+          "cer": 0.0,
+          "wer": null,
+          "text": "លំហូរចរាចរណ៍គឺជាការសិក្សាទៅលើចលនារបស់អ្នកបើកបរ និងយានយន្តជាលក្ខណៈបុគ្គលម្នាក់ៗរវាងចំណុចពីរ និងអន្តរកម្មដែលពួកគេមានចំពោះគ្នាទៅវិញទៅមក"
+        },
+        {
+          "file": "km_05.wav",
+          "lang": "km",
+          "duration_s": 18.36,
+          "latency_ms": 3114.1,
+          "rtf": 0.1696,
+          "ttft_ms": 599.46,
+          "cer": 19.64,
+          "wer": null,
+          "text": "ទីក្រុងនេះក៏ជាមូលដ្ឋានដើម្បីឡើងភ្នំភ្លើង នេរ៉ាកនគោ រួមជាមួយនឹងការតាម ontent golara ដែលមានតម្លៃធំបំផុតនៅអាហ្វ្រិក"
+        },
+        {
+          "file": "en_01.wav",
+          "lang": "en",
+          "duration_s": 3.215,
+          "latency_ms": 666.93,
+          "rtf": 0.2074,
+          "ttft_ms": 181.54,
+          "cer": 90.34,
+          "wer": 97.06,
+          "text": "seve outwitch of the"
+        },
+        {
+          "file": "en_02.wav",
+          "lang": "en",
+          "duration_s": 4.32,
+          "latency_ms": 900.24,
+          "rtf": 0.2084,
+          "ttft_ms": 60.98,
+          "cer": 12.68,
+          "wer": 37.5,
+          "text": "many people don think about the mis innource because they have feathers and confly"
+        },
+        {
+          "file": "en_03.wav",
+          "lang": "en",
+          "duration_s": 4.8,
+          "latency_ms": 1092.54,
+          "rtf": 0.2276,
+          "ttft_ms": 61.69,
+          "cer": 38.03,
+          "wer": 46.67,
+          "text": "the night between one fifty and 20 copies were veined now known as then leprodsides"
+        },
+        {
+          "file": "en_04.wav",
+          "lang": "en",
+          "duration_s": 5.72,
+          "latency_ms": 1229.16,
+          "rtf": 0.2149,
+          "ttft_ms": 195.53,
+          "cer": 9.09,
+          "wer": 30.0,
+          "text": "the internet comminds elements a both mass and an interpersonal communication"
+        },
+        {
+          "file": "en_05.wav",
+          "lang": "en",
+          "duration_s": 5.76,
+          "latency_ms": 1055.32,
+          "rtf": 0.1832,
+          "ttft_ms": 27.68,
+          "cer": 14.67,
+          "wer": 33.33,
+          "text": "the cabbage juis changes colour depending on how a static basic alklined the chemical is"
+        },
+        {
+          "file": "mixed_01.wav",
+          "lang": "mixed",
+          "duration_s": 12.325,
+          "latency_ms": 2057.17,
+          "rtf": 0.1669,
+          "ttft_ms": 206.46,
+          "cer": 51.02,
+          "wer": null,
+          "text": "សំណើមនៅលើដៃរបស់អ្នកនឹងមានប្រតិកម្មជាមួយនឹងស្រទាប់ខាងក្រៅ ដែលនឹងអាចដឹងជាមុនបាន រួចបង្កើតជាសំបកមួយប្រភេទ these iserve outwitch indi"
+        },
+        {
+          "file": "km_01_48khz.wav",
+          "lang": "km",
+          "duration_s": 8.76,
+          "latency_ms": 1756.66,
+          "rtf": 0.2005,
+          "ttft_ms": 206.84,
+          "cer": 0.0,
+          "wer": null,
+          "text": "សំណើមនៅលើដៃរបស់អ្នកនឹងមានប្រតិកម្មជាមួយនឹងស្រទាប់ខាងក្រៅ ដែលនឹងអាចដឹងជាមុនបាន រួចបង្កើតជាសំបកមួយប្រភេទ"
+        },
+        {
+          "file": "km_long.wav",
+          "lang": "km",
+          "duration_s": 34.14,
+          "latency_ms": 5009.97,
+          "rtf": 0.1467,
+          "ttft_ms": 133.07,
+          "cer": 6.44,
+          "wer": null,
+          "text": "សំណើមនៅលើដៃរបស់អ្នកនឹងមានប្រតិកម្មជាមួយនឹងស្រទាប់ខាងក្រៅ ដែលនឹងអាចដឹងជាមុនបាន រួចបង្កើតជាសំបកមួយប្រភេទជាលទ្ធផលអ្នកសម្តែងបានជក់បុរីកញ្ឆានៅលើឆាត ហើយរោងល្ខោននេះផ្ទាល់កំពុងតែលើកទឹកចិត្តឱ្យទស្សនិកជនចូលរួមមនុស្សមួយចំនួនគិតថា កុំនិយាយត្រូវ ប៉ុន្តែបើដូចជាជឿថាក៏និយាយមិនត្រូវទេ គាត់ថាប្រព័ន្ធព្រះអាទិត្យធ្វើដំណើរវិលជុំវិញផែនដី រួមទាំងព្រះអាទិត្យ និងផ្កាយដទៃទៀតផងដែរ"
+        }
+      ]
+    },
+    "python_int8_t1": {
+      "stage_profile": {
+        "km_01.wav": {
+          "load_ms": 1.281,
+          "resample_ms": 0.0,
+          "fbank_ms": 12.808,
+          "encoder_ms": 521.716,
+          "decoder_ms": 4.701,
+          "joiner_ms": 6.834,
+          "enc_calls": 29,
+          "dec_calls": 43,
+          "join_calls": 232
+        },
+        "km_01_48khz.wav": {
+          "load_ms": 2.881,
+          "resample_ms": 1236.241,
+          "fbank_ms": 13.368,
+          "encoder_ms": 495.402,
+          "decoder_ms": 4.141,
+          "joiner_ms": 6.425,
+          "enc_calls": 29,
+          "dec_calls": 43,
+          "join_calls": 232
+        }
+      },
+      "total_audio_s": 148.94,
+      "total_wall_s": 7.886,
+      "overall_rtf": 0.0529,
+      "audio_s_per_wall_s": 18.89,
+      "cpu_utilization_pct": 198.2,
+      "p50_ms": 566.72,
+      "p95_ms": 1816.53,
+      "p99_ms": 1885.22,
+      "peak_rss_mb": 612.23,
+      "avg_km_cer": 5.45,
+      "avg_en_cer": 32.68,
+      "avg_en_wer": 47.58,
+      "items": [
+        {
+          "file": "km_01.wav",
+          "lang": "km",
+          "duration_s": 8.76,
+          "latency_ms": 566.72,
+          "rtf": 0.0647,
+          "ttft_ms": 72.44,
+          "cer": 0.0,
+          "wer": null,
+          "text": "សំណើមនៅលើដៃរបស់អ្នកនឹងមានប្រតិកម្មជាមួយនឹងស្រទាប់ខាងក្រៅ ដែលនឹងអាចដឹងជាមុនបាន រួចបង្កើតជាសំបកមួយប្រភេទ"
+        },
+        {
+          "file": "km_02.wav",
+          "lang": "km",
+          "duration_s": 9.66,
+          "latency_ms": 540.87,
+          "rtf": 0.056,
+          "ttft_ms": 93.58,
+          "cer": 6.25,
+          "wer": null,
+          "text": "ជាលទ្ធផល អ្នកសម្តែងបានជួបបារីកញ្ឆែនៅលើឆាក ហើយរងល្ខោននេះផ្ទាល់កំពុងតែលើកទឹកចិត្តឱ្យទស្សនិកជនចូលរួម"
+        },
+        {
+          "file": "km_03.wav",
+          "lang": "km",
+          "duration_s": 15.72,
+          "latency_ms": 816.58,
+          "rtf": 0.0519,
+          "ttft_ms": 109.67,
+          "cer": 6.83,
+          "wer": null,
+          "text": "មនុស្សមួយចំនួនគិតថា ក៏និយាយត្រូវ ប៉ុន្តែមនុស្សជាច្រើនជឿថាគាត់និយាយមិនត្រូវទេ គាត់ថាប្រព័ន្ធព្រះអាទិត្យធ្វើដំណើរវិលជំនី រួមទាំងព្រះអាទិត្យ និងផ្កាយដទៃទៀតផងដែរ"
+        },
+        {
+          "file": "km_04.wav",
+          "lang": "km",
+          "duration_s": 17.4,
+          "latency_ms": 769.68,
+          "rtf": 0.0442,
+          "ttft_ms": 158.65,
+          "cer": 0.0,
+          "wer": null,
+          "text": "លំហូរចរាចរណ៍គឺជាការសិក្សាទៅលើចលនារបស់អ្នកបើកបរ និងយានយន្តជាលក្ខណៈបុគ្គលម្នាក់ៗរវាងចំណុចពីរ និងអន្តរកម្មដែលពួកគេមានចំពោះគ្នាទៅវិញទៅមក"
+        },
+        {
+          "file": "km_05.wav",
+          "lang": "km",
+          "duration_s": 18.36,
+          "latency_ms": 725.49,
+          "rtf": 0.0395,
+          "ttft_ms": 152.92,
+          "cer": 19.64,
+          "wer": null,
+          "text": "ទីក្រុងនេះក៏ជាមូលដ្ឋានដើម្បីឡើងភ្នំភ្លើង និរ៉ាកនគោ រួមជាមួយនឹងការតាម ontent golara ដែលមានតម្លៃធំបំផុតនៅអាហ្វ្រិក"
+        },
+        {
+          "file": "en_01.wav",
+          "lang": "en",
+          "duration_s": 3.215,
+          "latency_ms": 136.69,
+          "rtf": 0.0425,
+          "ttft_ms": 65.26,
+          "cer": 90.34,
+          "wer": 97.06,
+          "text": "seve outwitch of the"
+        },
+        {
+          "file": "en_02.wav",
+          "lang": "en",
+          "duration_s": 4.32,
+          "latency_ms": 191.78,
+          "rtf": 0.0444,
+          "ttft_ms": 26.76,
+          "cer": 12.68,
+          "wer": 37.5,
+          "text": "many people don think about the mis innource because they have feathers and confly"
+        },
+        {
+          "file": "en_03.wav",
+          "lang": "en",
+          "duration_s": 4.8,
+          "latency_ms": 198.41,
+          "rtf": 0.0413,
+          "ttft_ms": 14.76,
+          "cer": 36.62,
+          "wer": 40.0,
+          "text": "the night between one fifty and 200 copies were veined now known as then leprodsides"
+        },
+        {
+          "file": "en_04.wav",
+          "lang": "en",
+          "duration_s": 5.72,
+          "latency_ms": 234.92,
+          "rtf": 0.0411,
+          "ttft_ms": 58.37,
+          "cer": 9.09,
+          "wer": 30.0,
+          "text": "the internet comminds elements a both mass and an interpersonal communication"
+        },
+        {
+          "file": "en_05.wav",
+          "lang": "en",
+          "duration_s": 5.76,
+          "latency_ms": 308.68,
+          "rtf": 0.0536,
+          "ttft_ms": 17.36,
+          "cer": 14.67,
+          "wer": 33.33,
+          "text": "the cabbage juis changes colour depending on how a static basic alklined the chemical is"
+        },
+        {
+          "file": "mixed_01.wav",
+          "lang": "mixed",
+          "duration_s": 12.325,
+          "latency_ms": 650.95,
+          "rtf": 0.0528,
+          "ttft_ms": 78.67,
+          "cer": 51.02,
+          "wer": null,
+          "text": "សំណើមនៅលើដៃរបស់អ្នកនឹងមានប្រតិកម្មជាមួយនឹងស្រទាប់ខាងក្រៅ ដែលនឹងអាចដឹងជាមុនបាន រួចបង្កើតជាសំបកមួយប្រភេទ these iserve outwitch indi"
+        },
+        {
+          "file": "km_01_48khz.wav",
+          "lang": "km",
+          "duration_s": 8.76,
+          "latency_ms": 899.7,
+          "rtf": 0.1027,
+          "ttft_ms": 119.92,
+          "cer": 0.0,
+          "wer": null,
+          "text": "សំណើមនៅលើដៃរបស់អ្នកនឹងមានប្រតិកម្មជាមួយនឹងស្រទាប់ខាងក្រៅ ដែលនឹងអាចដឹងជាមុនបាន រួចបង្កើតជាសំបកមួយប្រភេទ"
+        },
+        {
+          "file": "km_long.wav",
+          "lang": "km",
+          "duration_s": 34.14,
+          "latency_ms": 1845.52,
+          "rtf": 0.0541,
+          "ttft_ms": 83.13,
+          "cer": 6.44,
+          "wer": null,
+          "text": "សំណើមនៅលើដៃរបស់អ្នកនឹងមានប្រតិកម្មជាមួយនឹងស្រទាប់ខាងក្រៅ ដែលនឹងអាចដឹងជាមុនបាន រួចបង្កើតជាសំបកមួយប្រភេទជាលទ្ធផលអ្នកសម្តែងបានជក់បុរីកញ្ឆានៅលើឆាត ហើយរោងល្ខោននេះផ្ទាល់កំពុងតែលើកទឹកចិត្តឱ្យទស្សនិកជនចូលរួមមនុស្សមួយចំនួនគិតថា កុំនិយាយត្រូវ ប៉ុន្តែបើដូចជាជឿថាក៏និយាយមិនត្រូវទេ គាត់ថាប្រព័ន្ធព្រះអាទិត្យធ្វើដំណើរវិលជុំវិញផែនដី រួមទាំងព្រះអាទិត្យ និងផ្កាយដទៃទៀតផងដែរ"
+        }
+      ]
+    },
+    "python_int8_t2": {
+      "stage_profile": {
+        "km_01.wav": {
+          "load_ms": 1.233,
+          "resample_ms": 0.0,
+          "fbank_ms": 24.657,
+          "encoder_ms": 1006.767,
+          "decoder_ms": 10.579,
+          "joiner_ms": 16.783,
+          "enc_calls": 29,
+          "dec_calls": 43,
+          "join_calls": 232
+        },
+        "km_01_48khz.wav": {
+          "load_ms": 7.233,
+          "resample_ms": 1305.847,
+          "fbank_ms": 11.89,
+          "encoder_ms": 962.944,
+          "decoder_ms": 11.563,
+          "joiner_ms": 15.512,
+          "enc_calls": 29,
+          "dec_calls": 43,
+          "join_calls": 232
+        }
+      },
+      "total_audio_s": 148.94,
+      "total_wall_s": 18.7495,
+      "overall_rtf": 0.1259,
+      "audio_s_per_wall_s": 7.94,
+      "cpu_utilization_pct": 198.8,
+      "p50_ms": 1154.93,
+      "p95_ms": 3848.08,
+      "p99_ms": 4300.54,
+      "peak_rss_mb": 612.23,
+      "avg_km_cer": 5.45,
+      "avg_en_cer": 32.68,
+      "avg_en_wer": 47.58,
+      "items": [
+        {
+          "file": "km_01.wav",
+          "lang": "km",
+          "duration_s": 8.76,
+          "latency_ms": 963.05,
+          "rtf": 0.1099,
+          "ttft_ms": 111.25,
+          "cer": 0.0,
+          "wer": null,
+          "text": "សំណើមនៅលើដៃរបស់អ្នកនឹងមានប្រតិកម្មជាមួយនឹងស្រទាប់ខាងក្រៅ ដែលនឹងអាចដឹងជាមុនបាន រួចបង្កើតជាសំបកមួយប្រភេទ"
+        },
+        {
+          "file": "km_02.wav",
+          "lang": "km",
+          "duration_s": 9.66,
+          "latency_ms": 1154.93,
+          "rtf": 0.1196,
+          "ttft_ms": 160.56,
+          "cer": 6.25,
+          "wer": null,
+          "text": "ជាលទ្ធផល អ្នកសម្តែងបានជួបបារីកញ្ឆែនៅលើឆាក ហើយរងល្ខោននេះផ្ទាល់កំពុងតែលើកទឹកចិត្តឱ្យទស្សនិកជនចូលរួម"
+        },
+        {
+          "file": "km_03.wav",
+          "lang": "km",
+          "duration_s": 15.72,
+          "latency_ms": 1685.77,
+          "rtf": 0.1072,
+          "ttft_ms": 266.63,
+          "cer": 6.83,
+          "wer": null,
+          "text": "មនុស្សមួយចំនួនគិតថា ក៏និយាយត្រូវ ប៉ុន្តែមនុស្សជាច្រើនជឿថាគាត់និយាយមិនត្រូវទេ គាត់ថាប្រព័ន្ធព្រះអាទិត្យធ្វើដំណើរវិលជំនី រួមទាំងព្រះអាទិត្យ និងផ្កាយដទៃទៀតផងដែរ"
+        },
+        {
+          "file": "km_04.wav",
+          "lang": "km",
+          "duration_s": 17.4,
+          "latency_ms": 2445.92,
+          "rtf": 0.1406,
+          "ttft_ms": 331.07,
+          "cer": 0.0,
+          "wer": null,
+          "text": "លំហូរចរាចរណ៍គឺជាការសិក្សាទៅលើចលនារបស់អ្នកបើកបរ និងយានយន្តជាលក្ខណៈបុគ្គលម្នាក់ៗរវាងចំណុចពីរ និងអន្តរកម្មដែលពួកគេមានចំពោះគ្នាទៅវិញទៅមក"
+        },
+        {
+          "file": "km_05.wav",
+          "lang": "km",
+          "duration_s": 18.36,
+          "latency_ms": 2002.58,
+          "rtf": 0.1091,
+          "ttft_ms": 301.27,
+          "cer": 19.64,
+          "wer": null,
+          "text": "ទីក្រុងនេះក៏ជាមូលដ្ឋានដើម្បីឡើងភ្នំភ្លើង និរ៉ាគនគោ រួមជាមួយនឹងការតាម ontent golara ដែលមានតម្លៃធំបំផុតនៅអាហ្វ្រិក"
+        },
+        {
+          "file": "en_01.wav",
+          "lang": "en",
+          "duration_s": 3.215,
+          "latency_ms": 543.47,
+          "rtf": 0.169,
+          "ttft_ms": 111.75,
+          "cer": 90.34,
+          "wer": 97.06,
+          "text": "seve outwitch of the"
+        },
+        {
+          "file": "en_02.wav",
+          "lang": "en",
+          "duration_s": 4.32,
+          "latency_ms": 683.88,
+          "rtf": 0.1583,
+          "ttft_ms": 50.16,
+          "cer": 12.68,
+          "wer": 37.5,
+          "text": "many people don think about the mis innource because they have feathers and confly"
+        },
+        {
+          "file": "en_03.wav",
+          "lang": "en",
+          "duration_s": 4.8,
+          "latency_ms": 849.35,
+          "rtf": 0.1769,
+          "ttft_ms": 45.4,
+          "cer": 36.62,
+          "wer": 40.0,
+          "text": "the night between one fifty and 200 copies were veined now known as then leprodsides"
+        },
+        {
+          "file": "en_04.wav",
+          "lang": "en",
+          "duration_s": 5.72,
+          "latency_ms": 824.01,
+          "rtf": 0.1441,
+          "ttft_ms": 128.73,
+          "cer": 9.09,
+          "wer": 30.0,
+          "text": "the internet comminds elements a both mass and an interpersonal communication"
+        },
+        {
+          "file": "en_05.wav",
+          "lang": "en",
+          "duration_s": 5.76,
+          "latency_ms": 832.06,
+          "rtf": 0.1445,
+          "ttft_ms": 28.24,
+          "cer": 14.67,
+          "wer": 33.33,
+          "text": "the cabbage juis changes colour depending on how a static basic alklined the chemical is"
+        },
+        {
+          "file": "mixed_01.wav",
+          "lang": "mixed",
+          "duration_s": 12.325,
+          "latency_ms": 1630.38,
+          "rtf": 0.1323,
+          "ttft_ms": 181.44,
+          "cer": 51.02,
+          "wer": null,
+          "text": "សំណើមនៅលើដៃរបស់អ្នកនឹងមានប្រតិកម្មជាមួយនឹងស្រទាប់ខាងក្រៅ ដែលនឹងអាចដឹងជាមុនបាន រួចបង្កើតជាសំបកមួយប្រភេទ these iserve outwitch indi"
+        },
+        {
+          "file": "km_01_48khz.wav",
+          "lang": "km",
+          "duration_s": 8.76,
+          "latency_ms": 1278.7,
+          "rtf": 0.146,
+          "ttft_ms": 209.63,
+          "cer": 0.0,
+          "wer": null,
+          "text": "សំណើមនៅលើដៃរបស់អ្នកនឹងមានប្រតិកម្មជាមួយនឹងស្រទាប់ខាងក្រៅ ដែលនឹងអាចដឹងជាមុនបាន រួចបង្កើតជាសំបកមួយប្រភេទ"
+        },
+        {
+          "file": "km_long.wav",
+          "lang": "km",
+          "duration_s": 34.14,
+          "latency_ms": 3855.44,
+          "rtf": 0.1129,
+          "ttft_ms": 99.17,
+          "cer": 6.44,
+          "wer": null,
+          "text": "សំណើមនៅលើដៃរបស់អ្នកនឹងមានប្រតិកម្មជាមួយនឹងស្រទាប់ខាងក្រៅ ដែលនឹងអាចដឹងជាមុនបាន រួចបង្កើតជាសំបកមួយប្រភេទជាលទ្ធផលអ្នកសម្តែងបានជក់បុរីកញ្ឆានៅលើឆាត ហើយរោងល្ខោននេះផ្ទាល់កំពុងតែលើកទឹកចិត្តឱ្យទស្សនិកជនចូលរួមមនុស្សមួយចំនួនគិតថា កុំនិយាយត្រូវ ប៉ុន្តែបើដូចជាជឿថាក៏និយាយមិនត្រូវទេ គាត់ថាប្រព័ន្ធព្រះអាទិត្យធ្វើដំណើរវិលជុំវិញផែនដី រួមទាំងព្រះអាទិត្យ និងផ្កាយដទៃទៀតផងដែរ"
+        }
+      ]
+    }
+  }
+}

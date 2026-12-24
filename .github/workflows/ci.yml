@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            blood_arch: linux-x86_64
+            cc: clang-19
+          - os: macos-15
+            blood_arch: macos-arm64
+            cc: clang
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang-19
+
+      - name: Install Blood v0.0.22
+        run: |
+          ver=0.0.22
+          archive="blood-${ver}-${{ matrix.blood_arch }}.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${ver}"
+          mkdir -p "$HOME/.local/blood"
+          curl -fsSL "$base/$archive" -o "/tmp/$archive"
+          curl -fsSL "$base/SHA256SUMS.txt" -o /tmp/SHA256SUMS.txt
+          (cd /tmp && grep "  $archive\$" SHA256SUMS.txt | (command -v sha256sum >/dev/null && sha256sum -c - || shasum -a 256 -c -))
+          tar -xzf "/tmp/$archive" -C "$HOME/.local/blood"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+
+      - name: Setup ONNX Runtime v1.32.0
+        run: bash scripts/setup_ort.sh 1.32.0
+
+      - name: Check & Build Release Binary
+        env:
+          BLOOD_CC: ${{ matrix.cc }}
+        run: |
+          blood check --all-errors
+          blood build main --opt 3 --lto thin -o kiri-asr
+
+      - name: Run Unit Tests
+        env:
+          BLOOD_CC: ${{ matrix.cc }}
+        run: |
+          blood test -k "khmer text"
+          blood test -k "cer"
+          blood test -k "vocab"
+          blood test -k "wav"
+          blood test -k "resampler"
+          blood test -k "online fbank"
