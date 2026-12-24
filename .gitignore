@@ -5,3 +5,5 @@ models/
 *.o
 *.so
 *.dylib
+tools/
+fixtures/

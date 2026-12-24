@@ -72,3 +72,20 @@ Profiling `encoder.int8.onnx` with ORT's node-level profiler revealed that **79%
 
 - **Stage-level speedups already exceed 100×**: Polyphase resampling in Blood (`std.simd.f32x8`) is **566.6× faster** than Python (`2.21 ms` vs `1,252.1 ms`).
 - **End-to-end ceiling on 2 vCPUs**: On this 2-vCPU VM, Python FP32 already runs at `12.35× RT` (because ORT C++ kernels execute the Zipformer encoder in both Python and Blood). Reaching `100×` *over Python FP32* (`1,235× RT`, or `<0.26 ms` per 320 ms chunk) requires >40× more raw INT8/FP16 GEMM/Conv throughput than 2 CPU cores physically possess — achievable only by scaling across many CPU cores (e.g. 16-core Ryzen 7 7800X3D / i7-13700F or Apple M1 Max/M4 with CoreML/ANE) or a discrete CUDA/Metal GPU executing large concurrent batches.
+
+---
+
+## Apple M1 Max Native ARM64 Results (Milestone 5)
+
+Hardware: Apple M1 Max (10 cores: 8 Performance + 2 Efficiency), 64 GB unified memory, macOS ARM64, Blood `v0.0.22`, ONNX Runtime `v1.32.0` (`osx-arm64`), 148.94 s Khmer/English corpus, INT8.
+
+| Configuration | Cold Load | Wall Time | RTF | Speed (× RT) | Peak RSS |
+|---|---:|---:|---:|---:|---:|
+| M1 Max CPU `sim_n1` (`t=1`) | 130.3 ms | 3.559 s | 0.0239 | 41.9× | 108.1 MB |
+| M1 Max CPU `sim_n1` (`t=2`) | 130.3 ms | 3.437 s | 0.0231 | 43.3× | 112.5 MB |
+| M1 Max CPU `4w × b=1` | 130.3 ms | 3.923 s (595.8 s) | 0.0066 | 151.9× | 127.8 MB/w |
+| M1 Max CPU `8w × b=1` | 130.3 ms | 4.668 s (1,191.5 s) | 0.0039 | 255.3× | 131.3 MB/w |
+| M1 Max CPU `8w × b=4` | 186.8 ms | 4.254 s (1,191.5 s) | 0.0036 | 280.1× | 179.8 MB/w |
+| M1 Max CPU `10w × b=4` | 186.8 ms | 5.036 s (1,489.4 s) | 0.0034 | 295.8× | 192.7 MB/w |
+
+Raw measurements: `benchmarks/m1max_results.json`.
