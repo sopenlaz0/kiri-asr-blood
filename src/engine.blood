@@ -926,6 +926,231 @@ pub fn Recognizer.transcribe_batch_audio(mut me: Recognizer, items: [WavAudio], 
     move results
 }
 
+
+// Shared-session multi-threaded parallel transcription.
+// Runs K independent streams across W POSIX threads sharing a single loaded OrtSession
+// (zero model duplication, exact N=1 numerical parity, longest-first work stealing).
+pub fn Recognizer.transcribe_parallel_audio(mut me: Recognizer, items: [WavAudio], num_workers: i32) -> Vec<TranscribeResult> needs { Ort } fails { AsrError } {
+    let n_items = items.len()
+    let results = Vec.with_capacity<TranscribeResult>(n_items)
+    if n_items == 0 {
+        return move results
+    }
+    let t_all0 = std.perf.now_ns()
+
+    let all_feats = Vec.new<f32>()
+    let feat_offsets = Vec.with_capacity<u64>(n_items)
+    let all_nframes = Vec.with_capacity<u64>(n_items)
+    let all_nchunks = Vec.with_capacity<u64>(n_items)
+    let out_offsets = Vec.with_capacity<u64>(n_items)
+    let all_durs = Vec.with_capacity<f64>(n_items)
+
+    let min_tail = me.chunk_frames.to_f64() * 0.01 + 0.21
+    let tail_s = if TAIL_PADDING_S > min_tail { TAIL_PADDING_S } else { min_tail }
+    let chunk_out_elems = me.enc_out_frames * me.joiner_dim
+    let total_out_elems: u64 = 0
+    let ns_resamp_total: u64 = 0
+    let ns_fbank_total: u64 = 0
+
+    // Sort longest-first so long recordings start immediately on worker threads
+    let order = Vec.with_capacity<u64>(n_items)
+    for idx in 0..n_items {
+        order.push(idx)
+    }
+    for i in 1..n_items {
+        let key = order[i]
+        let key_len = items[key].samples.len()
+        let j = i
+        while j > 0 && items[order[j - 1]].samples.len() < key_len {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[j] = key
+    }
+
+    for oi in 0..n_items {
+        let idx = order[oi]
+        let sr = items[idx].sample_rate.to_u64()
+        let dur_s = items[idx].samples.len().to_f64() / sr.to_f64()
+        all_durs.push(dur_s)
+        let tail_n = (tail_s * sr.to_f64()).to_u64()
+        let zeros = Vec.filled<f32>(tail_n, 0.0)
+        let fb = OnlineFbank.new()
+        let f_off = all_feats.len()
+        feat_offsets.push(f_off)
+
+        if sr == SAMPLE_RATE {
+            let tf = std.perf.now_ns()
+            fb.feed(me.fbank_tables, items[idx].samples.view_of(), mut all_feats)
+            fb.feed(me.fbank_tables, zeros.view_of(), mut all_feats)
+            fb.flush(me.fbank_tables, mut all_feats)
+            ns_fbank_total += std.perf.now_ns() - tf
+        } else {
+            let tr = std.perf.now_ns()
+            let resamp = Resampler.new(sr, SAMPLE_RATE)
+            let tmp = Vec.with_capacity<f32>(items[idx].samples.len() / 2 + 4096)
+            resamp.feed(items[idx].samples.view_of(), mut tmp)
+            resamp.feed(zeros.view_of(), mut tmp)
+            resamp.flush(mut tmp)
+            ns_resamp_total += std.perf.now_ns() - tr
+            let tf = std.perf.now_ns()
+            fb.feed(me.fbank_tables, tmp.view_of(), mut all_feats)
+            fb.flush(me.fbank_tables, mut all_feats)
+            ns_fbank_total += std.perf.now_ns() - tf
+        }
+        let nf = (all_feats.len() - f_off) / NUM_MEL
+        all_nframes.push(nf)
+        let nc: u64 = if nf >= me.chunk_frames { 1 + (nf - me.chunk_frames) / me.chunk_shift } else { 0 }
+        all_nchunks.push(nc)
+        out_offsets.push(total_out_elems)
+        total_out_elems += nc * chunk_out_elems
+    }
+
+    let all_enc_out = Vec.filled<f32>(if total_out_elems > 0 { total_out_elems } else { 1 }, 0.0)
+    let t_enc0 = std.perf.now_ns()
+    let rc = Ort.parallel_encode_streams(
+        me.model_h,
+        num_workers,
+        all_feats.view_of(),
+        feat_offsets.view_of(),
+        all_nframes.view_of(),
+        mut all_enc_out.items.slice_mut(0, all_enc_out.len()),
+        out_offsets.view_of()
+    )
+    let ns_enc_total = std.perf.now_ns() - t_enc0
+    if rc < 0 {
+        fail .InferenceFailed("parallel encoder inference failed")
+    }
+
+    let dec_s = me.create_stream()?
+    defer { dec_s.destroy() }
+
+    let out_texts = Vec.with_capacity<str>(n_items)
+    let orig_durs = Vec.filled<f64>(n_items, 0.0)
+    for _ in 0..n_items {
+        out_texts.push("")
+    }
+
+    for oi in 0..n_items {
+        let orig_idx = order[oi]
+        orig_durs[orig_idx] = all_durs[oi]
+        let nc = all_nchunks[oi]
+        let n_frames_out = nc * me.enc_out_frames
+        let base = out_offsets[oi]
+        let hyps = make_initial_hyps(me.context_size)
+        for fi in 0..n_frames_out {
+            let off = base + fi * me.joiner_dim
+            let enc_slice = all_enc_out.items.slice(off, off + me.joiner_dim)
+            if me.decoding_method == "greedy_search" {
+                me.greedy_step_hyps(mut dec_s, enc_slice, mut hyps)?
+            } else {
+                me.beam_step_hyps(mut dec_s, enc_slice, mut hyps)?
+            }
+        }
+        let bidx = best_hyp_index(hyps.view_of())
+        out_texts[orig_idx] = me.vocab.decode(hyps[bidx].tokens.view_of(), me.context_size)
+    }
+
+    let elapsed_total_s = (std.perf.now_ns() - t_all0).to_f64() / 1e9
+    let nf_items = n_items.to_f64()
+    let share_s = elapsed_total_s / nf_items
+    for idx in 0..n_items {
+        let dur_s = orig_durs[idx]
+        let rtf = if dur_s > 0.0 { share_s / dur_s } else { 0.0 }
+        results.push(TranscribeResult {
+            text: out_texts[idx].clone()
+            duration_s: dur_s
+            elapsed_s: share_s
+            rtf: rtf
+            segments: Vec.new<Segment>()
+            profile: StageProfile {
+                resample_ms: (ns_resamp_total.to_f64() / 1e6) / nf_items
+                fbank_ms: (ns_fbank_total.to_f64() / 1e6) / nf_items
+                encoder_ms: (ns_enc_total.to_f64() / 1e6) / nf_items
+                decoder_ms: (dec_s.ns_decoder.to_f64() / 1e6) / nf_items
+                joiner_ms: (dec_s.ns_joiner.to_f64() / 1e6) / nf_items
+                enc_calls: 0
+                dec_calls: dec_s.dec_calls
+                join_calls: dec_s.join_calls
+            }
+        })
+    }
+    move results
+}
+
+// Energy-based silence-valley splitter for single-file multi-core parallel transcription.
+pub fn Recognizer.transcribe_samples_parallel(mut me: Recognizer, samples: [f32], sample_rate: u64, num_workers: i32) -> TranscribeResult needs { Ort } fails { AsrError } {
+    let dur_s = samples.len().to_f64() / sample_rate.to_f64()
+    if num_workers <= 1 || dur_s < 12.0 {
+        return me.transcribe_samples(samples, sample_rate)?
+    }
+    let t0 = std.perf.now_ns()
+    let max_segs: u64 = (dur_s / 6.0).to_u64()
+    let target_segs: u64 = if max_segs < 2 { 2 } else if max_segs > num_workers.to_u64() { num_workers.to_u64() } else { max_segs }
+    let seg_len = samples.len() / target_segs
+    let win = sample_rate / 20 // 50ms energy window
+    let search_rad = sample_rate * 2 // +/- 2s around ideal split point
+
+    let cuts = Vec.with_capacity<u64>(target_segs + 1)
+    cuts.push(0)
+    for k in 1..target_segs {
+        let ideal = k * seg_len
+        let lo = if ideal > search_rad { ideal - search_rad } else { win }
+        let hi = if ideal + search_rad + win < samples.len() { ideal + search_rad } else { samples.len() - win }
+        let best_pos = ideal
+        let best_e: f64 = 1e30
+        let p = lo
+        while p < hi {
+            let e: f64 = 0.0
+            for j in 0..win {
+                let v = samples[p + j].to_f64()
+                e += v * v
+            }
+            if e < best_e {
+                best_e = e
+                best_pos = p + win / 2
+            }
+            p += win / 2
+        }
+        cuts.push(best_pos)
+    }
+    cuts.push(samples.len())
+
+    let chunks = Vec.with_capacity<WavAudio>(target_segs)
+    for k in 0..target_segs {
+        let a = cuts[k]
+        let b = cuts[k + 1]
+        let sub = Vec.with_capacity<f32>(b - a)
+        for j in a..b {
+            sub.push(samples[j])
+        }
+        chunks.push(WavAudio {
+            sample_rate: sample_rate.to_u32()
+            channels: 1
+            samples: move sub
+        })
+    }
+
+    let sub_res = me.transcribe_parallel_audio(chunks.view_of(), num_workers)?
+    let parts = Vec.with_capacity<str>(sub_res.len())
+    for k in 0..sub_res.len() {
+        if !sub_res[k].text.is_empty() {
+            parts.push(sub_res[k].text.clone())
+        }
+    }
+    let text = std.text.join(parts, " ")
+    let elapsed_s = (std.perf.now_ns() - t0).to_f64() / 1e9
+    let rtf = if dur_s > 0.0 { elapsed_s / dur_s } else { 0.0 }
+    TranscribeResult {
+        text: move text
+        duration_s: dur_s
+        elapsed_s: elapsed_s
+        rtf: rtf
+        segments: Vec.new<Segment>()
+        profile: sub_res[0].profile
+    }
+}
+
 pub struct Stream {
     priv ort_stream: u64
     priv fbank: OnlineFbank

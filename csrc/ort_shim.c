@@ -16,6 +16,8 @@
 #include <stdio.h>
 #include <time.h>
 #include <dlfcn.h>
+#include <pthread.h>
+#include <unistd.h>
 #include <sys/resource.h>
 
 #define KIRI_MAX_STATE_TENSORS 128
@@ -44,6 +46,12 @@ typedef struct {
     OrtSession* enc_sess;
     OrtSession* dec_sess;
     OrtSession* join_sess;
+    OrtSession* enc_pool[64];
+    int32_t enc_pool_size;
+    char* enc_path;
+    int32_t saved_threads;
+    int32_t saved_spin;
+    int32_t saved_opt;
 
     int32_t chunk_frames;    // T (e.g. 45)
     int32_t chunk_shift;     // decode_chunk_len (e.g. 32)
@@ -243,19 +251,51 @@ uint64_t kiri_ort_model_load(
         OrtStatus* sp_st = api->AddSessionConfigEntry(so, "session.intra_op.allow_spinning", "0");
         if (sp_st) api->ReleaseStatus(sp_st);
     }
+    OrtSessionOptions* enc_so = NULL;
     if (provider_id == 1) {
 #if defined(__APPLE__)
-        typedef OrtStatus* (*OrtAppendCoreMLFn)(OrtSessionOptions*, uint32_t);
-        OrtAppendCoreMLFn append_coreml = (OrtAppendCoreMLFn)dlsym(g_ort_dl, "OrtSessionOptionsAppendExecutionProvider_CoreML");
-        if (append_coreml) {
-            // Enable on subgraphs (0x002) + MLProgram (0x010) for Apple Silicon ANE/GPU
-            OrtStatus* cst = append_coreml(so, 0x002u | 0x010u);
-            if (cst) api->ReleaseStatus(cst);
+        if (api->CloneSessionOptions(so, &enc_so) == NULL) {
+            const char* keys[4] = {
+                "ModelFormat",
+                "MLComputeUnits",
+                "AllowLowPrecisionAccumulationOnGPU",
+                "ModelCacheDirectory"
+            };
+            const char* vals[4] = {
+                "MLProgram",
+                "ALL",
+                "1",
+                "/tmp/kiri_coreml_cache"
+            };
+            OrtStatus* cst = api->SessionOptionsAppendExecutionProvider(enc_so, "CoreML", keys, vals, 4);
+            if (cst) {
+                fprintf(stderr, "kiri-asr: CoreML EP init warning: %s (falling back to CPU)\n", api->GetErrorMessage(cst));
+                api->ReleaseStatus(cst);
+                api->ReleaseSessionOptions(enc_so);
+                enc_so = NULL;
+            }
         }
 #endif
     }
 
-    if (check_status(api, api->CreateSession(env->env, enc_path, so, &m->enc_sess), m->last_error, sizeof(m->last_error)) != 0) goto fail;
+    if (enc_so != NULL) {
+        OrtStatus* est = api->CreateSession(env->env, enc_path, enc_so, &m->enc_sess);
+        api->ReleaseSessionOptions(enc_so);
+        enc_so = NULL;
+        if (est != NULL) {
+            fprintf(stderr, "kiri-asr: CoreML encoder session failed: %s (falling back to CPU)\n", api->GetErrorMessage(est));
+            api->ReleaseStatus(est);
+            if (check_status(api, api->CreateSession(env->env, enc_path, so, &m->enc_sess), m->last_error, sizeof(m->last_error)) != 0) goto fail;
+        }
+    } else {
+        if (check_status(api, api->CreateSession(env->env, enc_path, so, &m->enc_sess), m->last_error, sizeof(m->last_error)) != 0) goto fail;
+    }
+    m->enc_pool[0] = m->enc_sess;
+    m->enc_pool_size = 1;
+    m->enc_path = strdup(enc_path);
+    m->saved_threads = threads;
+    m->saved_spin = disable_spinning;
+    m->saved_opt = graph_opt_level;
     if (check_status(api, api->CreateSession(env->env, dec_path, so, &m->dec_sess), m->last_error, sizeof(m->last_error)) != 0) goto fail;
     if (check_status(api, api->CreateSession(env->env, join_path, so, &m->join_sess), m->last_error, sizeof(m->last_error)) != 0) goto fail;
 
@@ -427,6 +467,10 @@ void kiri_ort_model_destroy(uint64_t model_h) {
     if (!model_h) return;
     KiriOrtModel* m = (KiriOrtModel*)(uintptr_t)model_h;
     const OrtApi* api = m->env->api;
+    for (int32_t i = 1; i < m->enc_pool_size; i++) {
+        if (m->enc_pool[i]) api->ReleaseSession(m->enc_pool[i]);
+    }
+    free(m->enc_path);
     if (m->enc_sess) api->ReleaseSession(m->enc_sess);
     if (m->dec_sess) api->ReleaseSession(m->dec_sess);
     if (m->join_sess) api->ReleaseSession(m->join_sess);
@@ -594,12 +638,13 @@ void kiri_ort_stream_destroy(uint64_t stream_h) {
     free(s);
 }
 
-int32_t kiri_ort_stream_encode_chunk(
+static int32_t stream_encode_chunk_with_sess(
     uint64_t stream_h,
+    OrtSession* sess,
     const float* feats, size_t feats_len,
     float* enc_out, size_t enc_out_len
 ) {
-    if (!stream_h || !feats || !enc_out) return -1;
+    if (!stream_h || !sess || !feats || !enc_out) return -1;
     KiriOrtStream* s = (KiriOrtStream*)(uintptr_t)stream_h;
     KiriOrtModel* m = s->model;
     const OrtApi* api = m->env->api;
@@ -623,7 +668,7 @@ int32_t kiri_ort_stream_encode_chunk(
     }
 
     OrtStatus* st = api->Run(
-        m->enc_sess, NULL,
+        sess, NULL,
         m->enc_in_names, inputs, m->num_states + 1,
         m->enc_out_names, m->num_states + 1, outputs
     );
@@ -632,6 +677,16 @@ int32_t kiri_ort_stream_encode_chunk(
     s->active_bank = nxt;
     memcpy(enc_out, s->enc_out_buf, expected_out * sizeof(float));
     return m->enc_out_frames;
+}
+
+int32_t kiri_ort_stream_encode_chunk(
+    uint64_t stream_h,
+    const float* feats, size_t feats_len,
+    float* enc_out, size_t enc_out_len
+) {
+    if (!stream_h) return -1;
+    KiriOrtStream* s = (KiriOrtStream*)(uintptr_t)stream_h;
+    return stream_encode_chunk_with_sess(stream_h, s->model->enc_sess, feats, feats_len, enc_out, enc_out_len);
 }
 
 // ============================================================================
@@ -887,4 +942,159 @@ uint64_t kiri_ort_get_cpu_time_ns(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts) != 0) return 0;
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+int32_t kiri_ort_num_cpus(void) {
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? (int32_t)n : 1;
+}
+
+static OrtSession* create_extra_enc_session(KiriOrtModel* m) {
+    const OrtApi* api = m->env->api;
+    OrtSessionOptions* so = NULL;
+    if (api->CreateSessionOptions(&so) != NULL) return NULL;
+    api->SetIntraOpNumThreads(so, m->saved_threads);
+    api->SetInterOpNumThreads(so, 1);
+    GraphOptimizationLevel opt_lvl = ORT_ENABLE_ALL;
+    if (m->saved_opt == 0) opt_lvl = ORT_DISABLE_ALL;
+    else if (m->saved_opt == 1) opt_lvl = ORT_ENABLE_BASIC;
+    else if (m->saved_opt == 2) opt_lvl = ORT_ENABLE_EXTENDED;
+    api->SetSessionGraphOptimizationLevel(so, opt_lvl);
+    api->SetSessionLogSeverityLevel(so, 3);
+    if (m->saved_spin) {
+        OrtStatus* sp_st = api->AddSessionConfigEntry(so, "session.intra_op.allow_spinning", "0");
+        if (sp_st) api->ReleaseStatus(sp_st);
+    }
+    OrtSession* sess = NULL;
+    OrtStatus* st = api->CreateSession(m->env->env, m->enc_path, so, &sess);
+    api->ReleaseSessionOptions(so);
+    if (st != NULL) {
+        api->ReleaseStatus(st);
+        return NULL;
+    }
+    return sess;
+}
+
+typedef struct {
+    uint64_t model_h;
+    const float* all_feats;
+    const uint64_t* feat_offsets;
+    const uint64_t* n_frames;
+    float* all_enc_out;
+    const uint64_t* out_offsets;
+    size_t n_streams;
+    size_t next_stream;
+    int32_t error_code;
+} ParallelEncodeCtx;
+
+typedef struct {
+    ParallelEncodeCtx* ctx;
+    int32_t worker_id;
+} ParallelWorkerArg;
+
+static void* parallel_encode_worker(void* arg) {
+    ParallelWorkerArg* wa = (ParallelWorkerArg*)arg;
+    ParallelEncodeCtx* ctx = wa->ctx;
+    int32_t wid = wa->worker_id;
+    KiriOrtModel* m = (KiriOrtModel*)(uintptr_t)ctx->model_h;
+    if (wid > 0 && wid < 64 && m->enc_pool[wid] == NULL) {
+        m->enc_pool[wid] = create_extra_enc_session(m);
+    }
+    OrtSession* sess = (wid >= 0 && wid < 64 && m->enc_pool[wid]) ? m->enc_pool[wid] : m->enc_sess;
+    uint64_t sh = kiri_ort_stream_create(ctx->model_h);
+    if (!sh) {
+        __atomic_store_n(&ctx->error_code, -10, __ATOMIC_RELAXED);
+        return NULL;
+    }
+    size_t cf = (size_t)m->chunk_frames;
+    size_t cs = (size_t)m->chunk_shift;
+    size_t chunk_in_elems = cf * 80;
+    size_t chunk_out_elems = (size_t)m->enc_out_frames * (size_t)m->joiner_dim;
+
+    while (1) {
+        size_t s = __atomic_fetch_add(&ctx->next_stream, 1, __ATOMIC_RELAXED);
+        if (s >= ctx->n_streams) break;
+        if (__atomic_load_n(&ctx->error_code, __ATOMIC_RELAXED) != 0) break;
+
+        kiri_ort_stream_reset(sh);
+        size_t nf = (size_t)ctx->n_frames[s];
+        const float* fbase = ctx->all_feats + ctx->feat_offsets[s];
+        float* obase = ctx->all_enc_out + ctx->out_offsets[s];
+        size_t head = 0;
+        size_t chunk_idx = 0;
+        while (nf >= cf && head + cf <= nf) {
+            int32_t rc = stream_encode_chunk_with_sess(
+                sh, sess,
+                fbase + head * 80, chunk_in_elems,
+                obase + chunk_idx * chunk_out_elems, chunk_out_elems
+            );
+            if (rc < 0) {
+                __atomic_store_n(&ctx->error_code, rc, __ATOMIC_RELAXED);
+                break;
+            }
+            head += cs;
+            chunk_idx++;
+        }
+    }
+    kiri_ort_stream_destroy(sh);
+    return NULL;
+}
+
+int32_t kiri_ort_parallel_encode_streams(
+    uint64_t model_h,
+    int32_t num_workers,
+    const float* all_feats, size_t all_feats_len,
+    const uint64_t* feat_offsets, size_t n_streams,
+    const uint64_t* n_frames, size_t n_frames_len,
+    float* all_enc_out, size_t all_enc_out_len,
+    const uint64_t* out_offsets, size_t out_offsets_len
+) {
+    (void)all_feats_len;
+    (void)all_enc_out_len;
+    if (!model_h || !all_feats || !feat_offsets || !n_frames || !all_enc_out || !out_offsets) return -1;
+    if (n_streams == 0) return 0;
+    if (n_frames_len < n_streams || out_offsets_len < n_streams) return -2;
+
+    KiriOrtModel* m = (KiriOrtModel*)(uintptr_t)model_h;
+    int32_t w = num_workers > 0 ? num_workers : kiri_ort_num_cpus();
+    if ((size_t)w > n_streams) w = (int32_t)n_streams;
+    if (w > 64) w = 64;
+
+    // Workers lazily initialize their own lock-free OrtSession concurrently on first call.
+    if (w > m->enc_pool_size) {
+        m->enc_pool_size = w;
+    }
+
+    ParallelEncodeCtx ctx;
+    ctx.model_h = model_h;
+    ctx.all_feats = all_feats;
+    ctx.feat_offsets = feat_offsets;
+    ctx.n_frames = n_frames;
+    ctx.all_enc_out = all_enc_out;
+    ctx.out_offsets = out_offsets;
+    ctx.n_streams = n_streams;
+    ctx.next_stream = 0;
+    ctx.error_code = 0;
+
+    ParallelWorkerArg wargs[64];
+    if (w <= 1) {
+        wargs[0].ctx = &ctx;
+        wargs[0].worker_id = 0;
+        parallel_encode_worker(&wargs[0]);
+        return ctx.error_code;
+    }
+
+    pthread_t threads[64];
+    int32_t spawned = 0;
+    for (int32_t i = 0; i < w; i++) {
+        wargs[i].ctx = &ctx;
+        wargs[i].worker_id = i;
+        if (pthread_create(&threads[i], NULL, parallel_encode_worker, &wargs[i]) == 0) {
+            spawned++;
+        }
+    }
+    for (int32_t i = 0; i < spawned; i++) {
+        pthread_join(threads[i], NULL);
+    }
+    return ctx.error_code;
 }

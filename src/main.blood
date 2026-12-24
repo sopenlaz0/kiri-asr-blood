@@ -1,11 +1,12 @@
 // kiri-asr-blood CLI:
 //   kiri-asr transcribe <input.wav...> [--json] [--model DIR] [--precision fp32|int8]
-//            [--threads N] [--batch N] [--no-opt] [--decoding-method greedy_search|modified_beam_search]
-//            [--blank-penalty F] [--segments] [--profile]
+//            [--threads N] [--workers N|auto] [--batch N] [--no-opt]
+//            [--decoding-method greedy_search|modified_beam_search]
+//            [--blank-penalty F] [--provider cpu|coreml|cuda] [--segments] [--profile]
 //   kiri-asr stream --stdin --sample-rate 16000 [--model DIR] [--precision fp32|int8]
 //            [--threads N] [--no-opt]
 //   kiri-asr benchmark <fixtures_dir> [--model DIR] [--precision fp32|int8]
-//            [--threads N] [--batch N] [--no-opt] [--trials 3] [--json]
+//            [--threads N] [--workers N|auto] [--batch N] [--no-opt] [--trials 3] [--json]
 
 fn fmt_f64_2(x: f64) -> str {
     let scaled = std.f64.floor(x * 100.0 + 0.5).to_i64()
@@ -36,11 +37,19 @@ fn default_model_dir() -> str needs { std.sys.Env } {
     std.sys.Env.var("KIRI_ASR_MODEL_DIR") ?? "../models/kiri-asr-small"
 }
 
+fn parse_workers_arg(val: str) -> i32 needs { Ort } fails { std.Malformed, std.Overflow } {
+    if val == "auto" {
+        Ort.num_cpus()
+    } else {
+        std.num.parse_i64(val)?.to_i32()
+    }
+}
+
 fn print_usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("Usage:")
-    std.sys.Stdio.eprintln("  kiri-asr transcribe <file.wav...> [--json] [--model DIR] [--precision fp32|int8] [--threads N] [--batch N] [--no-opt] [--decoding-method greedy_search|modified_beam_search] [--blank-penalty F] [--segments] [--profile]")
+    std.sys.Stdio.eprintln("  kiri-asr transcribe <file.wav...> [--json] [--model DIR] [--precision fp32|int8] [--threads N] [--workers N|auto] [--batch N] [--no-opt] [--decoding-method greedy_search|modified_beam_search] [--blank-penalty F] [--provider cpu|coreml|cuda] [--segments] [--profile]")
     std.sys.Stdio.eprintln("  kiri-asr stream --stdin [--sample-rate 16000] [--model DIR] [--precision fp32|int8] [--threads N] [--no-opt]")
-    std.sys.Stdio.eprintln("  kiri-asr benchmark <fixtures_dir> [--model DIR] [--precision fp32|int8] [--threads N] [--batch N] [--no-opt] [--trials 3] [--json]")
+    std.sys.Stdio.eprintln("  kiri-asr benchmark <fixtures_dir> [--model DIR] [--precision fp32|int8] [--threads N] [--workers N|auto] [--batch N] [--no-opt] [--trials 3] [--json]")
 }
 
 fn cmd_transcribe(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, Ort } fails { std.sys.IoError, std.Malformed, std.Overflow } {
@@ -49,6 +58,7 @@ fn cmd_transcribe(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.
     let as_json = false
     let show_profile = false
     let batch_size: u64 = 1
+    let workers: i32 = 1
     let i: u64 = 1
     while i < args.len() {
         let a = args[i]
@@ -69,6 +79,9 @@ fn cmd_transcribe(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.
         } else if a == "--threads" && i + 1 < args.len() {
             i += 1
             cfg.num_threads = std.num.parse_i64(args[i])?.to_i32()
+        } else if a == "--workers" && i + 1 < args.len() {
+            i += 1
+            workers = parse_workers_arg(args[i])?
         } else if a == "--batch" && i + 1 < args.len() {
             i += 1
             batch_size = std.num.parse_u64(args[i])?
@@ -105,6 +118,43 @@ fn cmd_transcribe(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.
         _ => ?
     }
     defer { rec.destroy() }
+
+    if workers > 1 && batch_size <= 1 && files.len() > 1 {
+        let wavs = Vec.with_capacity<WavAudio>(files.len())
+        let ok_files = Vec.with_capacity<str>(files.len())
+        let status: u8 = 0
+        for fi in 0..files.len() {
+            let f = files[fi]
+            let w = decode_wav_file(f) catch {
+                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("kiri-asr: $f: failed to read file"); status = 1; continue }
+                WavError.InvalidHeader => { std.sys.Stdio.eprintln("kiri-asr: $f: invalid WAV header"); status = 1; continue }
+                WavError.UnsupportedFormat(fmt, bits) => { std.sys.Stdio.eprintln("kiri-asr: $f: unsupported WAV format=$fmt bits=$bits"); status = 1; continue }
+                WavError.TruncatedData => { std.sys.Stdio.eprintln("kiri-asr: $f: truncated WAV data"); status = 1; continue }
+            }
+            wavs.push(move w)
+            ok_files.push(f.clone())
+        }
+        let par_res = rec.transcribe_parallel_audio(wavs.view_of(), workers) catch {
+            AsrError.InferenceFailed(msg) => { std.sys.Stdio.eprintln("kiri-asr: $msg"); return 1 }
+            AsrError.InitFailed(msg) => { std.sys.Stdio.eprintln("kiri-asr: $msg"); return 1 }
+            AsrError.ModelLoadFailed(msg) => { std.sys.Stdio.eprintln("kiri-asr: $msg"); return 1 }
+            AsrError.InvalidConfig(msg) => { std.sys.Stdio.eprintln("kiri-asr: $msg"); return 1 }
+            AsrError.StreamFinished => { return 1 }
+            AsrError.SampleRateMismatch(_, _) => { return 1 }
+        }
+        for fi in 0..par_res.len() {
+            let f = ok_files[fi]
+            let res = par_res[fi]
+            if as_json {
+                let f_esc = json_escape(f)
+                let t_esc = json_escape(res.text)
+                std.sys.Stdio.write_out("{\"file\":\"$f_esc\",\"text\":\"$t_esc\",\"duration\":${fmt_f64_2(res.duration_s)},\"elapsed_ms\":${fmt_f64_2(res.elapsed_s * 1000.0)},\"rtf\":${fmt_f64_4(res.rtf)}}\n")?
+            } else {
+                std.sys.Stdio.write_out("$f\t${res.text}\n")?
+            }
+        }
+        return status
+    }
 
     if batch_size > 1 && files.len() > 1 {
         let wavs = Vec.with_capacity<WavAudio>(files.len())
@@ -146,37 +196,54 @@ fn cmd_transcribe(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.
     let status: u8 = 0
     for fi in 0..files.len() {
         let f = files[fi]
-        let res = rec.transcribe_file(f) catch {
-            std.sys.IoError { .. } => {
-                std.sys.Stdio.eprintln("kiri-asr: $f: failed to read file")
-                status = 1
-                continue
+        let res = if workers > 1 {
+            let wav = decode_wav_file(f) catch {
+                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("kiri-asr: $f: failed to read file"); status = 1; continue }
+                WavError.InvalidHeader => { std.sys.Stdio.eprintln("kiri-asr: $f: invalid WAV header"); status = 1; continue }
+                WavError.UnsupportedFormat(fmt, bits) => { std.sys.Stdio.eprintln("kiri-asr: $f: unsupported WAV format=$fmt bits=$bits"); status = 1; continue }
+                WavError.TruncatedData => { std.sys.Stdio.eprintln("kiri-asr: $f: truncated WAV data"); status = 1; continue }
             }
-            WavError.InvalidHeader => {
-                std.sys.Stdio.eprintln("kiri-asr: $f: invalid WAV header")
-                status = 1
-                continue
+            rec.transcribe_samples_parallel(wav.samples.view_of(), wav.sample_rate.to_u64(), workers) catch {
+                AsrError.InferenceFailed(msg) => { std.sys.Stdio.eprintln("kiri-asr: $f: $msg"); status = 1; continue }
+                AsrError.InitFailed(msg) => { std.sys.Stdio.eprintln("kiri-asr: $msg"); status = 1; continue }
+                AsrError.ModelLoadFailed(msg) => { std.sys.Stdio.eprintln("kiri-asr: $msg"); status = 1; continue }
+                AsrError.InvalidConfig(msg) => { std.sys.Stdio.eprintln("kiri-asr: $msg"); status = 1; continue }
+                AsrError.StreamFinished => { status = 1; continue }
+                AsrError.SampleRateMismatch(_, _) => { status = 1; continue }
             }
-            WavError.UnsupportedFormat(fmt, bits) => {
-                std.sys.Stdio.eprintln("kiri-asr: $f: unsupported WAV format=$fmt bits=$bits")
-                status = 1
-                continue
+        } else {
+            rec.transcribe_file(f) catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("kiri-asr: $f: failed to read file")
+                    status = 1
+                    continue
+                }
+                WavError.InvalidHeader => {
+                    std.sys.Stdio.eprintln("kiri-asr: $f: invalid WAV header")
+                    status = 1
+                    continue
+                }
+                WavError.UnsupportedFormat(fmt, bits) => {
+                    std.sys.Stdio.eprintln("kiri-asr: $f: unsupported WAV format=$fmt bits=$bits")
+                    status = 1
+                    continue
+                }
+                WavError.TruncatedData => {
+                    std.sys.Stdio.eprintln("kiri-asr: $f: truncated WAV data")
+                    status = 1
+                    continue
+                }
+                AsrError.InferenceFailed(msg) => {
+                    std.sys.Stdio.eprintln("kiri-asr: $f: $msg")
+                    status = 1
+                    continue
+                }
+                AsrError.InitFailed(msg) => { std.sys.Stdio.eprintln("kiri-asr: $msg"); status = 1; continue }
+                AsrError.ModelLoadFailed(msg) => { std.sys.Stdio.eprintln("kiri-asr: $msg"); status = 1; continue }
+                AsrError.InvalidConfig(msg) => { std.sys.Stdio.eprintln("kiri-asr: $msg"); status = 1; continue }
+                AsrError.StreamFinished => { status = 1; continue }
+                AsrError.SampleRateMismatch(_, _) => { status = 1; continue }
             }
-            WavError.TruncatedData => {
-                std.sys.Stdio.eprintln("kiri-asr: $f: truncated WAV data")
-                status = 1
-                continue
-            }
-            AsrError.InferenceFailed(msg) => {
-                std.sys.Stdio.eprintln("kiri-asr: $f: $msg")
-                status = 1
-                continue
-            }
-            AsrError.InitFailed(msg) => { std.sys.Stdio.eprintln("kiri-asr: $msg"); status = 1; continue }
-            AsrError.ModelLoadFailed(msg) => { std.sys.Stdio.eprintln("kiri-asr: $msg"); status = 1; continue }
-            AsrError.InvalidConfig(msg) => { std.sys.Stdio.eprintln("kiri-asr: $msg"); status = 1; continue }
-            AsrError.StreamFinished => { status = 1; continue }
-            AsrError.SampleRateMismatch(_, _) => { status = 1; continue }
         }
 
         if as_json {
@@ -306,6 +373,7 @@ fn cmd_benchmark(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.E
     let dir = ""
     let trials: u64 = 3
     let batch_size: u64 = 1
+    let workers: i32 = 1
     let as_json = false
     let i: u64 = 1
     while i < args.len() {
@@ -323,6 +391,9 @@ fn cmd_benchmark(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.E
         } else if a == "--threads" && i + 1 < args.len() {
             i += 1
             cfg.num_threads = std.num.parse_i64(args[i])?.to_i32()
+        } else if a == "--workers" && i + 1 < args.len() {
+            i += 1
+            workers = parse_workers_arg(args[i])?
         } else if a == "--batch" && i + 1 < args.len() {
             i += 1
             batch_size = std.num.parse_u64(args[i])?
@@ -375,6 +446,77 @@ fn cmd_benchmark(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.E
     if wav_files.is_empty() {
         std.sys.Stdio.eprintln("kiri-asr benchmark: no .wav files found in $dir")
         return 2
+    }
+
+    // Shared-session multi-threaded parallel benchmark mode (--workers N > 1)
+    if workers > 1 && batch_size <= 1 {
+        let wavs = Vec.with_capacity<WavAudio>(wav_files.len())
+        let total_audio_s: f64 = 0.0
+        for fi in 0..wav_files.len() {
+            let fpath = std.path.join(dir, wav_files[fi])
+            let w = decode_wav_file(fpath) catch {
+                std.sys.IoError { .. } => { return 1 }
+                WavError.InvalidHeader => { return 1 }
+                WavError.UnsupportedFormat(_, _) => { return 1 }
+                WavError.TruncatedData => { return 1 }
+            }
+            total_audio_s += w.samples.len().to_f64() / w.sample_rate.to_f64()
+            wavs.push(move w)
+        }
+
+        // Warmup pass
+        let _ = rec.transcribe_parallel_audio(wavs.view_of(), workers) catch {
+            AsrError.InferenceFailed(msg) => { std.sys.Stdio.eprintln("kiri-asr: $msg"); return 1 }
+            AsrError.InitFailed(msg) => { std.sys.Stdio.eprintln("kiri-asr: $msg"); return 1 }
+            AsrError.ModelLoadFailed(_) => { return 1 }
+            AsrError.InvalidConfig(_) => { return 1 }
+            AsrError.StreamFinished => { return 1 }
+            AsrError.SampleRateMismatch(_, _) => { return 1 }
+        }
+
+        let sum_wall_s: f64 = 0.0
+        let total_cpu_ns: u64 = 0
+        let last_res = Vec.new<TranscribeResult>()
+        for _ in 0..trials {
+            let cpu0 = Ort.get_cpu_time_ns()
+            let t0 = std.perf.now_ns()
+            let res = rec.transcribe_parallel_audio(wavs.view_of(), workers) catch {
+                AsrError.InferenceFailed(msg) => { std.sys.Stdio.eprintln("kiri-asr: $msg"); return 1 }
+                AsrError.InitFailed(msg) => { std.sys.Stdio.eprintln("kiri-asr: $msg"); return 1 }
+                AsrError.ModelLoadFailed(_) => { return 1 }
+                AsrError.InvalidConfig(_) => { return 1 }
+                AsrError.StreamFinished => { return 1 }
+                AsrError.SampleRateMismatch(_, _) => { return 1 }
+            }
+            let dt_s = (std.perf.now_ns() - t0).to_f64() / 1e9
+            let cpu1 = Ort.get_cpu_time_ns()
+            sum_wall_s += dt_s
+            total_cpu_ns += (cpu1 - cpu0)
+            last_res = move res
+        }
+
+        let avg_wall_s = sum_wall_s / trials.to_f64()
+        let overall_rtf = if total_audio_s > 0.0 { avg_wall_s / total_audio_s } else { 0.0 }
+        let x_rt = if avg_wall_s > 0.0 { total_audio_s / avg_wall_s } else { 0.0 }
+        let cpu_s = (total_cpu_ns.to_f64() / 1e9) / trials.to_f64()
+        let cpu_pct = if avg_wall_s > 0.0 { 100.0 * cpu_s / avg_wall_s } else { 0.0 }
+        let rss_kb = Ort.get_peak_rss_kb()
+
+        let item_jsons = Vec.new<str>()
+        for fi in 0..last_res.len() {
+            let f_esc = json_escape(wav_files[fi])
+            let t_esc = json_escape(last_res[fi].text)
+            let dur_s = last_res[fi].duration_s
+            let row = "{\"file\":\"$f_esc\",\"duration_s\":${fmt_f64_2(dur_s)},\"text\":\"$t_esc\"}"
+            item_jsons.push(move row)
+        }
+        if as_json {
+            let joined = std.text.join(item_jsons, ",")
+            std.sys.Stdio.write_out("{\"load_ms\":${fmt_f64_2(load_ms)},\"workers\":$workers,\"batch_size\":1,\"total_audio_s\":${fmt_f64_2(total_audio_s)},\"total_wall_s\":${fmt_f64_4(avg_wall_s)},\"overall_rtf\":${fmt_f64_4(overall_rtf)},\"audio_s_per_wall_s\":${fmt_f64_2(x_rt)},\"cpu_utilization_pct\":${fmt_f64_2(cpu_pct)},\"peak_rss_mb\":${fmt_f64_2(rss_kb.to_f64() / 1024.0)},\"items\":[$joined]}\n")?
+        } else {
+            std.sys.Stdio.write_out("PARALLEL(W=$workers): load=${fmt_f64_2(load_ms)}ms audio=${fmt_f64_2(total_audio_s)}s wall=${fmt_f64_4(avg_wall_s)}s rtf=${fmt_f64_4(overall_rtf)} (${fmt_f64_2(x_rt)}x RT) cpu=${fmt_f64_2(cpu_pct)}% rss=${fmt_f64_2(rss_kb.to_f64() / 1024.0)}MB\n")?
+        }
+        return 0
     }
 
     // Batched benchmark mode (--batch N > 1)
@@ -448,7 +590,7 @@ fn cmd_benchmark(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.E
         return 0
     }
 
-    // Single-stream benchmark mode (batch_size == 1)
+    // Single-stream benchmark mode (batch_size == 1, workers == 1)
     let first_p = std.path.join(dir, wav_files[0])
     let _ = rec.transcribe_file(first_p) catch {
         std.sys.IoError { .. } => { return 1 }

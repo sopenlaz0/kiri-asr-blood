@@ -1,0 +1,79 @@
+{
+  "hardware": "Apple M1 Max (10-core: 8P+2E, 64 GiB)",
+  "precision": "int8",
+  "single_process": {
+    "corpus_1x_w1": {
+      "workers": 1,
+      "load_ms": 133.7,
+      "total_audio_s": 148.94,
+      "total_wall_s": 3.8788,
+      "overall_rtf": 0.026,
+      "audio_s_per_wall_s": 38.4,
+      "cpu_utilization_pct": 98.51,
+      "peak_rss_mb": 111.16
+    },
+    "corpus_1x_w4": {
+      "workers": 4,
+      "load_ms": 143.72,
+      "total_audio_s": 148.94,
+      "total_wall_s": 1.0971,
+      "overall_rtf": 0.0074,
+      "audio_s_per_wall_s": 135.76,
+      "cpu_utilization_pct": 359.78,
+      "peak_rss_mb": 330.03,
+      "exact_parity_vs_w1": "13/13"
+    },
+    "corpus_1x_w8": {
+      "workers": 8,
+      "load_ms": 145.28,
+      "total_audio_s": 148.94,
+      "total_wall_s": 1.0836,
+      "overall_rtf": 0.0073,
+      "audio_s_per_wall_s": 137.45,
+      "cpu_utilization_pct": 415.08,
+      "peak_rss_mb": 519.45,
+      "exact_parity_vs_w1": "13/13"
+    },
+    "corpus_1x_w10": {
+      "workers": 10,
+      "load_ms": 148.97,
+      "total_audio_s": 148.94,
+      "total_wall_s": 1.0604,
+      "overall_rtf": 0.0071,
+      "audio_s_per_wall_s": 140.45,
+      "cpu_utilization_pct": 416.9,
+      "peak_rss_mb": 616.36,
+      "exact_parity_vs_w1": "13/13"
+    },
+    "corpus_4x_w4": {
+      "workers": 4,
+      "load_ms": 141.12,
+      "total_audio_s": 595.76,
+      "total_wall_s": 4.5902,
+      "overall_rtf": 0.0077,
+      "audio_s_per_wall_s": 129.79,
+      "cpu_utilization_pct": 356.1,
+      "peak_rss_mb": 410.88
+    },
+    "corpus_4x_w8": {
+      "workers": 8,
+      "load_ms": 150.25,
+      "total_audio_s": 595.76,
+      "total_wall_s": 3.5395,
+      "overall_rtf": 0.0059,
+      "audio_s_per_wall_s": 168.32,
+      "cpu_utilization_pct": 569.32,
+      "peak_rss_mb": 631.28
+    },
+    "corpus_4x_w10": {
+      "workers": 10,
+      "load_ms": 152.67,
+      "total_audio_s": 595.76,
+      "total_wall_s": 3.592,
+      "overall_rtf": 0.006,
+      "audio_s_per_wall_s": 165.86,
+      "cpu_utilization_pct": 577.41,
+      "peak_rss_mb": 724.66
+    }
+  }
+}
