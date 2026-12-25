@@ -705,29 +705,33 @@ static OrtStatus* append_tensorrt_ep_v2(const OrtApi* api, OrtSessionOptions* so
     if (!cache_dir || !cache_dir[0]) cache_dir = "/tmp/kiri_trt_cache";
     const char* opt_lvl = getenv("KIRI_TRT_OPT_LEVEL");
     if (!opt_lvl || !opt_lvl[0]) opt_lvl = "3";
+    const char* int8_env = getenv("KIRI_TRT_INT8");
+    const char* fp8_env = getenv("KIRI_TRT_FP8");
+    const char* cg_env = getenv("KIRI_TRT_CUDA_GRAPH");
     mkdir(cache_dir, 0755);
     OrtTensorRTProviderOptionsV2* trt_opts = NULL;
     OrtStatus* st = api->CreateTensorRTProviderOptions(&trt_opts);
     if (st) return st;
-    const char* trt_keys[7] = {
-        "device_id",
-        "trt_fp16_enable",
-        "trt_engine_cache_enable",
-        "trt_engine_cache_path",
-        "trt_timing_cache_enable",
-        "trt_timing_cache_path",
-        "trt_builder_optimization_level"
-    };
-    const char* trt_vals[7] = {
-        "0",
-        "1",
-        "1",
-        cache_dir,
-        "1",
-        cache_dir,
-        opt_lvl
-    };
-    st = api->UpdateTensorRTProviderOptions(trt_opts, trt_keys, trt_vals, 7);
+    const char* trt_keys[12];
+    const char* trt_vals[12];
+    size_t nk = 0;
+    trt_keys[nk] = "device_id";                      trt_vals[nk++] = "0";
+    trt_keys[nk] = "trt_fp16_enable";                trt_vals[nk++] = "1";
+    trt_keys[nk] = "trt_engine_cache_enable";        trt_vals[nk++] = "1";
+    trt_keys[nk] = "trt_engine_cache_path";          trt_vals[nk++] = cache_dir;
+    trt_keys[nk] = "trt_timing_cache_enable";        trt_vals[nk++] = "1";
+    trt_keys[nk] = "trt_timing_cache_path";          trt_vals[nk++] = cache_dir;
+    trt_keys[nk] = "trt_builder_optimization_level"; trt_vals[nk++] = opt_lvl;
+    if (int8_env && int8_env[0] == '1') {
+        trt_keys[nk] = "trt_int8_enable";            trt_vals[nk++] = "1";
+    }
+    if (fp8_env && fp8_env[0] == '1') {
+        trt_keys[nk] = "trt_fp8_enable";             trt_vals[nk++] = "1";
+    }
+    if (cg_env && cg_env[0] == '1') {
+        trt_keys[nk] = "trt_cuda_graph_enable";      trt_vals[nk++] = "1";
+    }
+    st = api->UpdateTensorRTProviderOptions(trt_opts, trt_keys, trt_vals, nk);
     if (!st) {
         st = api->SessionOptionsAppendExecutionProvider_TensorRT_V2(so, trt_opts);
     }
@@ -750,6 +754,8 @@ uint64_t kiri_ort_model_load(
     int32_t graph_opt_level
 ) {
     if (!env_h || !enc_path || !dec_path || !join_path) return 0;
+    const char* enc_override = getenv("KIRI_ENC_PATH");
+    if (enc_override && enc_override[0]) enc_path = enc_override;
     KiriOrtEnv* env = (KiriOrtEnv*)(uintptr_t)env_h;
     const OrtApi* api = env->api;
 
@@ -1885,6 +1891,44 @@ static OrtSession* create_extra_enc_session(KiriOrtModel* m) {
 }
 
 typedef struct {
+    KiriOrtModel* m;
+    float blank_penalty;
+    const float* all_enc_out;
+    const uint64_t* out_offsets;
+    const uint64_t* n_out_frames;
+    int64_t* out_tokens;
+    uint64_t* out_tok_lens;
+    uint64_t max_toks_per_stream;
+
+    size_t* items;
+    size_t cap;
+    size_t head;
+    size_t tail;
+    int done;
+    int32_t error_code;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+} ReadyDecodeQueue;
+
+static void ready_q_push(ReadyDecodeQueue* q, size_t stream_idx) {
+    if (!q) return;
+    pthread_mutex_lock(&q->mu);
+    if (q->tail < q->cap) {
+        q->items[q->tail++] = stream_idx;
+    }
+    pthread_cond_signal(&q->cv);
+    pthread_mutex_unlock(&q->mu);
+}
+
+static void ready_q_finish(ReadyDecodeQueue* q) {
+    if (!q) return;
+    pthread_mutex_lock(&q->mu);
+    q->done = 1;
+    pthread_cond_broadcast(&q->cv);
+    pthread_mutex_unlock(&q->mu);
+}
+
+typedef struct {
     uint64_t model_h;
     const float* all_feats;
     const uint64_t* feat_offsets;
@@ -1894,6 +1938,7 @@ typedef struct {
     size_t n_streams;
     size_t next_stream;
     int32_t error_code;
+    ReadyDecodeQueue* decode_q;
 } ParallelEncodeCtx;
 
 typedef struct {
@@ -2107,6 +2152,7 @@ static void* mps_batched_encode_worker(void* arg) {
             slot_head[s] += (size_t)K * cs;
             slot_chunk[s] += (size_t)K;
             if (slot_head[s] + cf > (size_t)ctx->n_frames[idx]) {
+                ready_q_push(ctx->decode_q, idx);
                 slot_stream[s] = -1;
                 slot_head[s] = 0;
                 slot_chunk[s] = 0;
@@ -2229,6 +2275,7 @@ static void* parallel_batched_encode_worker(void* arg) {
             slot_head[s] += cs;
             slot_chunk[s]++;
             if (slot_head[s] + cf > (size_t)ctx->n_frames[idx]) {
+                ready_q_push(ctx->decode_q, idx);
                 slot_stream[s] = -1;
                 slot_head[s] = 0;
                 slot_chunk[s] = 0;
@@ -2263,7 +2310,7 @@ static void* parallel_batched_encode_worker(void* arg) {
     return NULL;
 }
 
-int32_t kiri_ort_parallel_encode_batched(
+static int32_t parallel_encode_batched_core(
     uint64_t model_h,
     int32_t num_workers,
     int32_t batch_size,
@@ -2271,7 +2318,8 @@ int32_t kiri_ort_parallel_encode_batched(
     const uint64_t* feat_offsets, size_t n_streams,
     const uint64_t* n_frames, size_t n_frames_len,
     float* all_enc_out, size_t all_enc_out_len,
-    const uint64_t* out_offsets, size_t out_offsets_len
+    const uint64_t* out_offsets, size_t out_offsets_len,
+    ReadyDecodeQueue* decode_q
 ) {
     if (batch_size <= 1) {
         return kiri_ort_parallel_encode_streams(
@@ -2301,6 +2349,7 @@ int32_t kiri_ort_parallel_encode_batched(
     ctx.n_streams = n_streams;
     ctx.next_stream = 0;
     ctx.error_code = 0;
+    ctx.decode_q = decode_q;
 
     // Multi-stream lock-free Metal GPU (provider=3) and Hybrid Metal GPU + CPU INT8 (provider=5)
     if ((m->provider_id == 3 || m->provider_id == 5) && get_or_load_mps(m, batch_size) != 0) {
@@ -3004,4 +3053,265 @@ int32_t kiri_ort_parallel_greedy_decode(
     }
     for (int32_t i = 0; i < spawned; i++) pthread_join(threads[i], NULL);
     return ctx.error_code;
+}
+
+static void native_decode_one_stream(
+    const KiriNativeRnnt* nr,
+    float blank_penalty,
+    const float* enc_base,
+    uint64_t nf,
+    int64_t* dst_toks,
+    uint64_t max_toks,
+    uint64_t* out_tok_len,
+    uint64_t* cache_keys,
+    float* cache_vecs,
+    float* spec_in,
+    float* logits
+) {
+    const size_t D = (size_t)nr->joiner_dim;
+    const size_t V = (size_t)nr->vocab_size;
+    if (nf == 0) {
+        *out_tok_len = 0;
+        return;
+    }
+    float dec_vec[512];
+    uint64_t tok_len = 0;
+    int64_t y0 = -1, y1 = 0;
+    uint64_t cur_key = ((uint64_t)(y0 + 1) << 16) | (uint64_t)(y1 + 1);
+    size_t slot = (size_t)(cur_key & KIRI_DEC_CACHE_MASK);
+    if (cache_keys[slot] == cur_key) {
+        memcpy(dec_vec, cache_vecs + slot * D, D * sizeof(float));
+    } else {
+        native_decoder_eval(nr, y0, y1, dec_vec);
+        cache_keys[slot] = cur_key;
+        memcpy(cache_vecs + slot * D, dec_vec, D * sizeof(float));
+    }
+
+    uint64_t fi = 0;
+    while (fi < nf) {
+        int M = (int)(nf - fi < (uint64_t)KIRI_SPEC_M ? (nf - fi) : (uint64_t)KIRI_SPEC_M);
+        for (int r = 0; r < M; r++) {
+            const float* ef = enc_base + (fi + (uint64_t)r) * D;
+            float* dst = spec_in + (size_t)r * D;
+            for (size_t j = 0; j < D; j++) dst[j] = ef[j] + dec_vec[j];
+        }
+        int md = M * (int)D;
+        if (g_vvtanhf) {
+            g_vvtanhf(spec_in, spec_in, &md);
+        } else {
+            for (int i = 0; i < md; i++) spec_in[i] = tanhf(spec_in[i]);
+        }
+        for (int r = 0; r < M; r++) {
+            memcpy(logits + (size_t)r * V, nr->join_b, V * sizeof(float));
+        }
+        if (g_cblas_sgemm) {
+            g_cblas_sgemm(101, 111, 112, M, (int)V, (int)D, 1.0f, spec_in, (int)D, nr->join_w, (int)D, 1.0f, logits, (int)V);
+        } else {
+            const float* restrict W = nr->join_w;
+            for (int r = 0; r < M; r++) {
+                const float* restrict a = spec_in + (size_t)r * D;
+                float* restrict c = logits + (size_t)r * V;
+                size_t y = 0;
+                for (; y + 3 < V; y += 4) {
+                    const float* restrict b0 = W + (y + 0) * D;
+                    const float* restrict b1 = W + (y + 1) * D;
+                    const float* restrict b2 = W + (y + 2) * D;
+                    const float* restrict b3 = W + (y + 3) * D;
+                    float s0 = c[y + 0], s1 = c[y + 1], s2 = c[y + 2], s3 = c[y + 3];
+                    for (size_t j = 0; j < D; j++) {
+                        float aj = a[j];
+                        s0 += aj * b0[j];
+                        s1 += aj * b1[j];
+                        s2 += aj * b2[j];
+                        s3 += aj * b3[j];
+                    }
+                    c[y + 0] = s0; c[y + 1] = s1; c[y + 2] = s2; c[y + 3] = s3;
+                }
+                for (; y < V; y++) {
+                    const float* restrict b = W + y * D;
+                    float acc = c[y];
+                    for (size_t j = 0; j < D; j++) acc += a[j] * b[j];
+                    c[y] = acc;
+                }
+            }
+        }
+
+        for (int r = 0; r < M; r++) {
+            float* row = logits + (size_t)r * V;
+            if (blank_penalty != 0.0f) row[0] -= blank_penalty;
+            int64_t best_y = 0;
+            float best_v = row[0];
+            for (size_t y = 1; y < V; y++) {
+                if (row[y] > best_v) {
+                    best_v = row[y];
+                    best_y = (int64_t)y;
+                }
+            }
+            fi++;
+            if (best_y != 0) {
+                if (tok_len < max_toks) dst_toks[tok_len++] = best_y;
+                y0 = y1;
+                y1 = best_y;
+                cur_key = ((uint64_t)(y0 + 1) << 16) | (uint64_t)(y1 + 1);
+                slot = (size_t)(cur_key & KIRI_DEC_CACHE_MASK);
+                if (cache_keys[slot] == cur_key) {
+                    memcpy(dec_vec, cache_vecs + slot * D, D * sizeof(float));
+                } else {
+                    native_decoder_eval(nr, y0, y1, dec_vec);
+                    cache_keys[slot] = cur_key;
+                    memcpy(cache_vecs + slot * D, dec_vec, D * sizeof(float));
+                }
+                break;
+            }
+        }
+    }
+    *out_tok_len = tok_len;
+}
+
+static void* overlapped_greedy_worker(void* arg) {
+    ReadyDecodeQueue* q = (ReadyDecodeQueue*)arg;
+    const KiriNativeRnnt* nr = q->m->native_rnnt;
+    const size_t D = (size_t)nr->joiner_dim;
+    const size_t V = (size_t)nr->vocab_size;
+
+    uint64_t* cache_keys = (uint64_t*)malloc(KIRI_DEC_CACHE_SIZE * sizeof(uint64_t));
+    float* cache_vecs = (float*)malloc(KIRI_DEC_CACHE_SIZE * D * sizeof(float));
+    float* spec_in = (float*)malloc((size_t)KIRI_SPEC_M * D * sizeof(float));
+    float* logits = (float*)malloc((size_t)KIRI_SPEC_M * V * sizeof(float));
+    if (!cache_keys || !cache_vecs || !spec_in || !logits) {
+        free(cache_keys); free(cache_vecs); free(spec_in); free(logits);
+        __atomic_store_n(&q->error_code, -11, __ATOMIC_RELAXED);
+        return NULL;
+    }
+    memset(cache_keys, 0xFF, KIRI_DEC_CACHE_SIZE * sizeof(uint64_t));
+
+    while (1) {
+        pthread_mutex_lock(&q->mu);
+        while (q->head == q->tail && !q->done) {
+            pthread_cond_wait(&q->cv, &q->mu);
+        }
+        if (q->head == q->tail && q->done) {
+            pthread_mutex_unlock(&q->mu);
+            break;
+        }
+        size_t s = q->items[q->head++];
+        pthread_mutex_unlock(&q->mu);
+
+        if (__atomic_load_n(&q->error_code, __ATOMIC_RELAXED) != 0) continue;
+        native_decode_one_stream(
+            nr, q->blank_penalty,
+            q->all_enc_out + q->out_offsets[s], q->n_out_frames[s],
+            q->out_tokens + s * q->max_toks_per_stream, q->max_toks_per_stream,
+            &q->out_tok_lens[s],
+            cache_keys, cache_vecs, spec_in, logits
+        );
+    }
+
+    free(cache_keys); free(cache_vecs); free(spec_in); free(logits);
+    return NULL;
+}
+
+int32_t kiri_ort_parallel_encode_batched(
+    uint64_t model_h,
+    int32_t num_workers,
+    int32_t batch_size,
+    const float* all_feats, size_t all_feats_len,
+    const uint64_t* feat_offsets, size_t n_streams,
+    const uint64_t* n_frames, size_t n_frames_len,
+    float* all_enc_out, size_t all_enc_out_len,
+    const uint64_t* out_offsets, size_t out_offsets_len
+) {
+    return parallel_encode_batched_core(
+        model_h, num_workers, batch_size,
+        all_feats, all_feats_len, feat_offsets, n_streams,
+        n_frames, n_frames_len, all_enc_out, all_enc_out_len, out_offsets, out_offsets_len,
+        NULL
+    );
+}
+
+int32_t kiri_ort_parallel_encode_decode_batched(
+    uint64_t model_h,
+    int32_t enc_workers,
+    int32_t dec_workers,
+    int32_t batch_size,
+    float blank_penalty,
+    const float* all_feats, size_t all_feats_len,
+    const uint64_t* feat_offsets, size_t n_streams,
+    const uint64_t* n_frames, size_t n_frames_len,
+    float* all_enc_out, size_t all_enc_out_len,
+    const uint64_t* out_offsets, size_t out_offsets_len,
+    const uint64_t* n_out_frames, size_t n_out_frames_len,
+    int64_t* out_tokens, size_t out_tokens_len,
+    uint64_t* out_tok_lens, size_t out_tok_lens_len,
+    uint64_t max_toks_per_stream
+) {
+    if (!model_h || !all_feats || !feat_offsets || !n_frames || !all_enc_out || !out_offsets ||
+        !n_out_frames || !out_tokens || !out_tok_lens) return -1;
+    if (n_streams == 0) return 0;
+    KiriOrtModel* m = (KiriOrtModel*)(uintptr_t)model_h;
+
+    if (batch_size <= 1 || !m->native_rnnt) {
+        int32_t rc = parallel_encode_batched_core(
+            model_h, enc_workers, batch_size,
+            all_feats, all_feats_len, feat_offsets, n_streams,
+            n_frames, n_frames_len, all_enc_out, all_enc_out_len, out_offsets, out_offsets_len,
+            NULL
+        );
+        if (rc < 0) return rc;
+        return kiri_ort_parallel_greedy_decode(
+            model_h, dec_workers, blank_penalty,
+            all_enc_out, all_enc_out_len, out_offsets, n_streams,
+            n_out_frames, n_out_frames_len,
+            out_tokens, out_tokens_len, out_tok_lens, out_tok_lens_len,
+            max_toks_per_stream
+        );
+    }
+
+    ReadyDecodeQueue dq;
+    memset(&dq, 0, sizeof(dq));
+    dq.m = m;
+    dq.blank_penalty = blank_penalty;
+    dq.all_enc_out = all_enc_out;
+    dq.out_offsets = out_offsets;
+    dq.n_out_frames = n_out_frames;
+    dq.out_tokens = out_tokens;
+    dq.out_tok_lens = out_tok_lens;
+    dq.max_toks_per_stream = max_toks_per_stream;
+    dq.cap = n_streams;
+    dq.items = (size_t*)malloc(n_streams * sizeof(size_t));
+    if (!dq.items) return -11;
+    pthread_mutex_init(&dq.mu, NULL);
+    pthread_cond_init(&dq.cv, NULL);
+
+    int32_t dw = dec_workers > 0 ? dec_workers : kiri_ort_num_cpus();
+    if (dw > 1 && enc_workers > 0) dw = dw > 2 ? dw - 1 : 1;
+    if (dw > 16) dw = 16;
+    if ((size_t)dw > n_streams) dw = (int32_t)n_streams;
+
+    pthread_t dthreads[16];
+    int32_t dspawned = 0;
+    for (int32_t i = 0; i < dw; i++) {
+        if (pthread_create(&dthreads[i], NULL, overlapped_greedy_worker, &dq) == 0) {
+            dspawned++;
+        }
+    }
+
+    int32_t enc_rc = parallel_encode_batched_core(
+        model_h, enc_workers, batch_size,
+        all_feats, all_feats_len, feat_offsets, n_streams,
+        n_frames, n_frames_len, all_enc_out, all_enc_out_len, out_offsets, out_offsets_len,
+        &dq
+    );
+
+    ready_q_finish(&dq);
+    for (int32_t i = 0; i < dspawned; i++) {
+        pthread_join(dthreads[i], NULL);
+    }
+
+    int32_t dec_rc = dq.error_code;
+    pthread_cond_destroy(&dq.cv);
+    pthread_mutex_destroy(&dq.mu);
+    free(dq.items);
+    if (enc_rc < 0) return enc_rc;
+    return dec_rc;
 }

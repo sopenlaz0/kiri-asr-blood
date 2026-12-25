@@ -858,48 +858,38 @@ pub fn Recognizer.transcribe_parallel_batched_audio(mut me: Recognizer, items: [
     }
 
     let all_enc_out = Vec.filled<f32>(if total_out_elems > 0 { total_out_elems } else { 1 }, 0.0)
-    let t_enc0 = std.perf.now_ns()
-    let rc = Ort.parallel_encode_batched(
-        me.model_h,
-        num_workers,
-        batch_size,
-        all_feats.view_of(),
-        feat_offsets.view_of(),
-        all_nframes.view_of(),
-        mut all_enc_out.items.slice_mut(0, all_enc_out.len()),
-        out_offsets.view_of()
-    )
-    let ns_enc_total = std.perf.now_ns() - t_enc0
-    if rc < 0 {
-        fail .InferenceFailed("parallel encoder inference failed")
-    }
-
     let out_texts = Vec.with_capacity<str>(n_items)
     let orig_durs = Vec.filled<f64>(n_items, 0.0)
     for _ in 0..n_items {
         out_texts.push("")
     }
+    let ns_enc_total: u64 = 0
     let ns_dec_total: u64 = 0
     let ns_join_total: u64 = 0
 
-    if me.decoding_method == "greedy_search" {
+    if me.decoding_method == "greedy_search" && batch_size > 1 {
         let out_tokens = Vec.filled<i64>(n_items * max_out_frames, 0)
         let out_tok_lens = Vec.filled<u64>(n_items, 0)
-        let t_j0 = std.perf.now_ns()
-        let drc = Ort.parallel_greedy_decode(
+        let t_enc0 = std.perf.now_ns()
+        let edrc = Ort.parallel_encode_decode_batched(
             me.model_h,
+            num_workers,
             cpu_w,
+            batch_size,
             me.blank_penalty,
-            all_enc_out.view_of(),
+            all_feats.view_of(),
+            feat_offsets.view_of(),
+            all_nframes.view_of(),
+            mut all_enc_out.items.slice_mut(0, all_enc_out.len()),
             out_offsets.view_of(),
             all_n_out_frames.view_of(),
             mut out_tokens.items.slice_mut(0, out_tokens.len()),
             mut out_tok_lens.items.slice_mut(0, out_tok_lens.len()),
             max_out_frames
         )
-        ns_join_total = std.perf.now_ns() - t_j0
-        if drc < 0 {
-            fail .InferenceFailed("parallel greedy decode failed")
+        ns_enc_total = std.perf.now_ns() - t_enc0
+        if edrc < 0 {
+            fail .InferenceFailed("parallel encode+decode inference failed")
         }
         for oi in 0..n_items {
             let orig_idx = order[oi]
@@ -909,24 +899,68 @@ pub fn Recognizer.transcribe_parallel_batched_audio(mut me: Recognizer, items: [
             out_texts[orig_idx] = me.vocab.decode(out_tokens.items.slice(tbase, tbase + tlen), 0)
         }
     } else {
-        let dec_s = me.create_stream()?
-        defer { dec_s.destroy() }
-        for oi in 0..n_items {
-            let orig_idx = order[oi]
-            orig_durs[orig_idx] = all_durs[oi]
-            let n_frames_out = all_n_out_frames[oi]
-            let base = out_offsets[oi]
-            let hyps = make_initial_hyps(me.context_size)
-            for fi in 0..n_frames_out {
-                let off = base + fi * me.joiner_dim
-                let enc_slice = all_enc_out.items.slice(off, off + me.joiner_dim)
-                me.beam_step_hyps(mut dec_s, enc_slice, mut hyps)?
-            }
-            let bidx = best_hyp_index(hyps.view_of())
-            out_texts[orig_idx] = me.vocab.decode(hyps[bidx].tokens.view_of(), me.context_size)
+        let t_enc0 = std.perf.now_ns()
+        let rc = Ort.parallel_encode_batched(
+            me.model_h,
+            num_workers,
+            batch_size,
+            all_feats.view_of(),
+            feat_offsets.view_of(),
+            all_nframes.view_of(),
+            mut all_enc_out.items.slice_mut(0, all_enc_out.len()),
+            out_offsets.view_of()
+        )
+        ns_enc_total = std.perf.now_ns() - t_enc0
+        if rc < 0 {
+            fail .InferenceFailed("parallel encoder inference failed")
         }
-        ns_dec_total = dec_s.ns_decoder
-        ns_join_total = dec_s.ns_joiner
+
+        if me.decoding_method == "greedy_search" {
+            let out_tokens = Vec.filled<i64>(n_items * max_out_frames, 0)
+            let out_tok_lens = Vec.filled<u64>(n_items, 0)
+            let t_j0 = std.perf.now_ns()
+            let drc = Ort.parallel_greedy_decode(
+                me.model_h,
+                cpu_w,
+                me.blank_penalty,
+                all_enc_out.view_of(),
+                out_offsets.view_of(),
+                all_n_out_frames.view_of(),
+                mut out_tokens.items.slice_mut(0, out_tokens.len()),
+                mut out_tok_lens.items.slice_mut(0, out_tok_lens.len()),
+                max_out_frames
+            )
+            ns_join_total = std.perf.now_ns() - t_j0
+            if drc < 0 {
+                fail .InferenceFailed("parallel greedy decode failed")
+            }
+            for oi in 0..n_items {
+                let orig_idx = order[oi]
+                orig_durs[orig_idx] = all_durs[oi]
+                let tlen = out_tok_lens[oi]
+                let tbase = oi * max_out_frames
+                out_texts[orig_idx] = me.vocab.decode(out_tokens.items.slice(tbase, tbase + tlen), 0)
+            }
+        } else {
+            let dec_s = me.create_stream()?
+            defer { dec_s.destroy() }
+            for oi in 0..n_items {
+                let orig_idx = order[oi]
+                orig_durs[orig_idx] = all_durs[oi]
+                let n_frames_out = all_n_out_frames[oi]
+                let base = out_offsets[oi]
+                let hyps = make_initial_hyps(me.context_size)
+                for fi in 0..n_frames_out {
+                    let off = base + fi * me.joiner_dim
+                    let enc_slice = all_enc_out.items.slice(off, off + me.joiner_dim)
+                    me.beam_step_hyps(mut dec_s, enc_slice, mut hyps)?
+                }
+                let bidx = best_hyp_index(hyps.view_of())
+                out_texts[orig_idx] = me.vocab.decode(hyps[bidx].tokens.view_of(), me.context_size)
+            }
+            ns_dec_total = dec_s.ns_decoder
+            ns_join_total = dec_s.ns_joiner
+        }
     }
 
     let elapsed_total_s = (std.perf.now_ns() - t_all0).to_f64() / 1e9
