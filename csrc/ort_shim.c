@@ -24,7 +24,7 @@
 
 #define KIRI_MAX_STATE_TENSORS 128
 #define KIRI_MAX_BEAM 16
-#define KIRI_MAX_BATCH 128
+#define KIRI_MAX_BATCH 256
 #define KIRI_MAX_MPS_STREAMS 8
 #define KIRI_MPS_RING 8
 #define KIRI_SPEC_M 8
@@ -303,6 +303,28 @@ static void init_accel_lib_once(void) {
         g_vvtanhf = (VvUnaryFn)dlsym(dl, "vvtanhf");
         g_vvlogf = (VvUnaryFn)dlsym(dl, "vvlogf");
     }
+#else
+    const char* blas_libs[6] = {
+        "libopenblas.so.0",
+        "libopenblas.so",
+        "libmkl_rt.so",
+        "libcblas.so.3",
+        "libblas.so.3",
+        "libblas.so"
+    };
+    for (int i = 0; i < 6; i++) {
+        void* dl = dlopen(blas_libs[i], RTLD_NOW | RTLD_LOCAL);
+        if (dl) {
+            CblasSgemmFn gemm = (CblasSgemmFn)dlsym(dl, "cblas_sgemm");
+            CblasSgemvFn gemv = (CblasSgemvFn)dlsym(dl, "cblas_sgemv");
+            if (gemm) {
+                g_cblas_sgemm = gemm;
+                g_cblas_sgemv = gemv;
+                return;
+            }
+            dlclose(dl);
+        }
+    }
 #endif
 }
 
@@ -315,6 +337,8 @@ typedef int (*CudaMemsetFn)(void*, int, size_t);
 typedef int (*CudaMemset2DFn)(void*, size_t, int, size_t, size_t);
 typedef int (*CudaMemcpyFn)(void*, const void*, size_t, int);
 typedef int (*CudaDeviceSynchronizeFn)(void);
+typedef int (*CudaHostAllocFn)(void**, size_t, unsigned int);
+typedef int (*CudaFreeHostFn)(void*);
 
 static pthread_once_t g_cudart_once = PTHREAD_ONCE_INIT;
 static void* g_cudart_dl = NULL;
@@ -322,6 +346,8 @@ static CudaMemsetFn g_cuda_memset = NULL;
 static CudaMemset2DFn g_cuda_memset_2d = NULL;
 static CudaMemcpyFn g_cuda_memcpy = NULL;
 static CudaDeviceSynchronizeFn g_cuda_device_sync = NULL;
+static CudaHostAllocFn g_cuda_host_alloc = NULL;
+static CudaFreeHostFn g_cuda_free_host = NULL;
 
 static void init_cudart_lib_once(void) {
 #if !defined(__APPLE__)
@@ -337,6 +363,8 @@ static void init_cudart_lib_once(void) {
                 g_cuda_memset_2d = (CudaMemset2DFn)dlsym(dl, "cudaMemset2D");
                 g_cuda_memcpy = mc;
                 g_cuda_device_sync = (CudaDeviceSynchronizeFn)dlsym(dl, "cudaDeviceSynchronize");
+                g_cuda_host_alloc = (CudaHostAllocFn)dlsym(dl, "cudaHostAlloc");
+                g_cuda_free_host = (CudaFreeHostFn)dlsym(dl, "cudaFreeHost");
                 return;
             }
             dlclose(dl);
@@ -673,23 +701,33 @@ static OrtStatus* append_cuda_ep_v2(const OrtApi* api, OrtSessionOptions* so, in
 }
 
 static OrtStatus* append_tensorrt_ep_v2(const OrtApi* api, OrtSessionOptions* so) {
-    mkdir("/tmp/kiri_trt_cache", 0755);
+    const char* cache_dir = getenv("KIRI_TRT_CACHE_DIR");
+    if (!cache_dir || !cache_dir[0]) cache_dir = "/tmp/kiri_trt_cache";
+    const char* opt_lvl = getenv("KIRI_TRT_OPT_LEVEL");
+    if (!opt_lvl || !opt_lvl[0]) opt_lvl = "3";
+    mkdir(cache_dir, 0755);
     OrtTensorRTProviderOptionsV2* trt_opts = NULL;
     OrtStatus* st = api->CreateTensorRTProviderOptions(&trt_opts);
     if (st) return st;
-    const char* trt_keys[4] = {
+    const char* trt_keys[7] = {
         "device_id",
         "trt_fp16_enable",
         "trt_engine_cache_enable",
-        "trt_engine_cache_path"
+        "trt_engine_cache_path",
+        "trt_timing_cache_enable",
+        "trt_timing_cache_path",
+        "trt_builder_optimization_level"
     };
-    const char* trt_vals[4] = {
+    const char* trt_vals[7] = {
         "0",
         "1",
         "1",
-        "/tmp/kiri_trt_cache"
+        cache_dir,
+        "1",
+        cache_dir,
+        opt_lvl
     };
-    st = api->UpdateTensorRTProviderOptions(trt_opts, trt_keys, trt_vals, 4);
+    st = api->UpdateTensorRTProviderOptions(trt_opts, trt_keys, trt_vals, 7);
     if (!st) {
         st = api->SessionOptionsAppendExecutionProvider_TensorRT_V2(so, trt_opts);
     }
@@ -1530,10 +1568,8 @@ uint64_t kiri_ort_batch_create(uint64_t model_h, int32_t batch_size) {
     return kiri_ort_batch_create_with_sess(model_h, batch_size, 0, m->enc_sess);
 }
 
-void kiri_ort_batch_reset_slot(uint64_t batch_h, int32_t slot_idx) {
-    if (!batch_h) return;
-    KiriOrtBatch* bt = (KiriOrtBatch*)(uintptr_t)batch_h;
-    if (slot_idx < 0 || slot_idx >= bt->batch_size) return;
+static void batch_reset_slot_internal(KiriOrtBatch* bt, int32_t slot_idx, int sync_cuda) {
+    if (!bt || slot_idx < 0 || slot_idx >= bt->batch_size) return;
     KiriOrtModel* m = bt->model;
     if (bt->mps_handle && g_mps_reset_slot) {
         pthread_mutex_lock(&m->mps_mu);
@@ -1572,9 +1608,14 @@ void kiri_ort_batch_reset_slot(uint64_t batch_h, int32_t slot_idx) {
             }
         }
     }
-    if (bt->cuda_io.active && g_cuda_device_sync) {
+    if (sync_cuda && bt->cuda_io.active && g_cuda_device_sync) {
         g_cuda_device_sync();
     }
+}
+
+void kiri_ort_batch_reset_slot(uint64_t batch_h, int32_t slot_idx) {
+    if (!batch_h) return;
+    batch_reset_slot_internal((KiriOrtBatch*)(uintptr_t)batch_h, slot_idx, 1);
 }
 
 void kiri_ort_batch_destroy(uint64_t batch_h) {
@@ -2109,10 +2150,32 @@ static void* parallel_batched_encode_worker(void* arg) {
     size_t cs = (size_t)m->chunk_shift;
     size_t chunk_in_elems = cf * 80;
     size_t chunk_out_elems = (size_t)m->enc_out_frames * (size_t)m->joiner_dim;
-    float* bx = (float*)calloc((size_t)B * chunk_in_elems, sizeof(float));
-    float* bo = (float*)calloc((size_t)B * chunk_out_elems, sizeof(float));
+    KiriOrtBatch* bt_ptr = (KiriOrtBatch*)(uintptr_t)bh;
+    size_t bx_bytes = (size_t)B * chunk_in_elems * sizeof(float);
+    size_t bo_bytes = (size_t)B * chunk_out_elems * sizeof(float);
+    float* bx = NULL;
+    float* bo = NULL;
+    int pinned = 0;
+    if (bt_ptr->cuda_io.active && g_cuda_host_alloc && g_cuda_free_host) {
+        if (g_cuda_host_alloc((void**)&bx, bx_bytes, 0) == 0 &&
+            g_cuda_host_alloc((void**)&bo, bo_bytes, 0) == 0) {
+            memset(bx, 0, bx_bytes);
+            memset(bo, 0, bo_bytes);
+            pinned = 1;
+        } else {
+            if (bx) g_cuda_free_host(bx);
+            if (bo) g_cuda_free_host(bo);
+            bx = NULL; bo = NULL;
+        }
+    }
+    if (!pinned) {
+        bx = (float*)calloc((size_t)B * chunk_in_elems, sizeof(float));
+        bo = (float*)calloc((size_t)B * chunk_out_elems, sizeof(float));
+    }
     if (!bx || !bo) {
-        free(bx); free(bo); kiri_ort_batch_destroy(bh);
+        if (pinned) { g_cuda_free_host(bx); g_cuda_free_host(bo); }
+        else { free(bx); free(bo); }
+        kiri_ort_batch_destroy(bh);
         __atomic_store_n(&ctx->error_code, -11, __ATOMIC_RELAXED);
         return NULL;
     }
@@ -2157,6 +2220,7 @@ static void* parallel_batched_encode_worker(void* arg) {
             __atomic_store_n(&ctx->error_code, rc, __ATOMIC_RELAXED);
             break;
         }
+        int any_reset = 0;
         for (int32_t s = 0; s < B; s++) {
             if (slot_stream[s] < 0) continue;
             size_t idx = (size_t)slot_stream[s];
@@ -2176,16 +2240,25 @@ static void* parallel_batched_encode_worker(void* arg) {
                     }
                     if ((size_t)ctx->n_frames[nidx] >= cf) {
                         slot_stream[s] = (int64_t)nidx;
-                        kiri_ort_batch_reset_slot(bh, s);
+                        batch_reset_slot_internal(bt_ptr, s, 0);
+                        any_reset = 1;
                         break;
                     }
                 }
             }
         }
+        if (any_reset && bt_ptr->cuda_io.active && g_cuda_device_sync) {
+            g_cuda_device_sync();
+        }
     }
 
-    free(bx);
-    free(bo);
+    if (pinned) {
+        g_cuda_free_host(bx);
+        g_cuda_free_host(bo);
+    } else {
+        free(bx);
+        free(bo);
+    }
     kiri_ort_batch_destroy(bh);
     return NULL;
 }
@@ -2672,11 +2745,28 @@ static void* parallel_greedy_worker_native(void* arg) {
             if (g_cblas_sgemm) {
                 g_cblas_sgemm(101, 111, 112, M, (int)V, (int)D, 1.0f, spec_in, (int)D, nr->join_w, (int)D, 1.0f, logits, (int)V);
             } else {
+                const float* restrict W = nr->join_w;
                 for (int r = 0; r < M; r++) {
-                    const float* a = spec_in + (size_t)r * D;
-                    float* c = logits + (size_t)r * V;
-                    for (size_t y = 0; y < V; y++) {
-                        const float* b = nr->join_w + y * D;
+                    const float* restrict a = spec_in + (size_t)r * D;
+                    float* restrict c = logits + (size_t)r * V;
+                    size_t y = 0;
+                    for (; y + 3 < V; y += 4) {
+                        const float* restrict b0 = W + (y + 0) * D;
+                        const float* restrict b1 = W + (y + 1) * D;
+                        const float* restrict b2 = W + (y + 2) * D;
+                        const float* restrict b3 = W + (y + 3) * D;
+                        float s0 = c[y + 0], s1 = c[y + 1], s2 = c[y + 2], s3 = c[y + 3];
+                        for (size_t j = 0; j < D; j++) {
+                            float aj = a[j];
+                            s0 += aj * b0[j];
+                            s1 += aj * b1[j];
+                            s2 += aj * b2[j];
+                            s3 += aj * b3[j];
+                        }
+                        c[y + 0] = s0; c[y + 1] = s1; c[y + 2] = s2; c[y + 3] = s3;
+                    }
+                    for (; y < V; y++) {
+                        const float* restrict b = W + y * D;
                         float acc = c[y];
                         for (size_t j = 0; j < D; j++) acc += a[j] * b[j];
                         c[y] = acc;
