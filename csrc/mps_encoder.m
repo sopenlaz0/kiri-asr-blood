@@ -464,6 +464,46 @@ uint64_t kiri_mps_load(const char* mpsg_path) {
     }
 }
 
+uint64_t kiri_mps_clone_stream(uint64_t base_handle) {
+    if (!base_handle) return 0;
+    @autoreleasepool {
+        KiriMpsHandle* src = (__bridge KiriMpsHandle*)(void*)(uintptr_t)base_handle;
+        KiriMpsHandle* h = [[KiriMpsHandle alloc] init];
+        h->device = src->device;
+        h->queue = [src->device newCommandQueue];
+        h->graph = src->graph;
+        h->executable = src->executable;
+        h->batch_size = src->batch_size;
+        h->num_inputs = src->num_inputs;
+        h->num_outputs = src->num_outputs;
+        memcpy(h->in_specs, src->in_specs, sizeof(h->in_specs));
+        memcpy(h->out_specs, src->out_specs, sizeof(h->out_specs));
+        h->active_bank = 0;
+
+        h->x_buf = [h->device newBufferWithLength:h->in_specs[0].byte_size options:MTLResourceStorageModeShared];
+        h->x_td = [[MPSGraphTensorData alloc] initWithMTLBuffer:h->x_buf
+                                                          shape:make_shape(h->in_specs[0].dims, h->in_specs[0].ndims)
+                                                       dataType:MPSDataTypeFloat32];
+        h->out_buf = [h->device newBufferWithLength:h->out_specs[0].byte_size options:MTLResourceStorageModeShared];
+        h->out_td = [[MPSGraphTensorData alloc] initWithMTLBuffer:h->out_buf
+                                                            shape:make_shape(h->out_specs[0].dims, h->out_specs[0].ndims)
+                                                         dataType:MPSDataTypeFloat32];
+        for (int b = 0; b < 2; b++) {
+            for (uint32_t i = 1; i < h->num_inputs; i++) {
+                IoSpec* sp = &h->in_specs[i];
+                size_t nb = sp->byte_size > 0 ? sp->byte_size : 4;
+                id<MTLBuffer> buf = [h->device newBufferWithLength:nb options:MTLResourceStorageModeShared];
+                memset(buf.contents, 0, nb);
+                h->state_bufs[b][i] = buf;
+                h->state_tds[b][i] = [[MPSGraphTensorData alloc] initWithMTLBuffer:buf
+                                                                             shape:make_shape(sp->dims, sp->ndims)
+                                                                          dataType:to_mps_dtype(sp->dtype)];
+            }
+        }
+        return (uint64_t)(uintptr_t)CFBridgingRetain(h);
+    }
+}
+
 void kiri_mps_destroy(uint64_t handle) {
     if (!handle) return;
     @autoreleasepool {

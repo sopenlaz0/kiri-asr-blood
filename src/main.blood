@@ -47,9 +47,9 @@ fn parse_workers_arg(val: str) -> i32 needs { Ort } fails { std.Malformed, std.O
 
 fn print_usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("Usage:")
-    std.sys.Stdio.eprintln("  kiri-asr transcribe <file.wav...> [--json] [--model DIR] [--precision fp32|int8] [--threads N] [--workers N|auto] [--batch N] [--no-opt] [--decoding-method greedy_search|modified_beam_search] [--blank-penalty F] [--provider cpu|metal|coreml|cuda|tensorrt] [--segments] [--profile]")
+    std.sys.Stdio.eprintln("  kiri-asr transcribe <file.wav...> [--json] [--model DIR] [--precision fp32|int8] [--threads N] [--workers N|auto] [--batch N] [--no-opt] [--decoding-method greedy_search|modified_beam_search] [--blank-penalty F] [--provider cpu|metal|hybrid|coreml|cuda|tensorrt] [--segments] [--profile]")
     std.sys.Stdio.eprintln("  kiri-asr stream --stdin [--sample-rate 16000] [--model DIR] [--precision fp32|int8] [--threads N] [--no-opt]")
-    std.sys.Stdio.eprintln("  kiri-asr benchmark <fixtures_dir> [--model DIR] [--precision fp32|int8] [--threads N] [--workers N|auto] [--batch N] [--provider cpu|metal|coreml|cuda|tensorrt] [--no-opt] [--trials 3] [--json]")
+    std.sys.Stdio.eprintln("  kiri-asr benchmark <fixtures_dir> [--model DIR] [--precision fp32|int8] [--threads N] [--workers N|auto] [--batch N] [--provider cpu|metal|hybrid|coreml|cuda|tensorrt] [--no-opt] [--trials 3] [--json]")
 }
 
 fn cmd_transcribe(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, Ort } fails { std.sys.IoError, std.Malformed, std.Overflow } {
@@ -59,6 +59,8 @@ fn cmd_transcribe(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.
     let show_profile = false
     let batch_size: u64 = 1
     let workers: i32 = 1
+    let workers_set = false
+    let batch_set = false
     let i: u64 = 1
     while i < args.len() {
         let a = args[i]
@@ -82,9 +84,11 @@ fn cmd_transcribe(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.
         } else if a == "--workers" && i + 1 < args.len() {
             i += 1
             workers = parse_workers_arg(args[i])?
+            workers_set = true
         } else if a == "--batch" && i + 1 < args.len() {
             i += 1
             batch_size = std.num.parse_u64(args[i])?
+            batch_set = true
         } else if a == "--decoding-method" && i + 1 < args.len() {
             i += 1
             cfg.decoding_method = args[i].clone()
@@ -104,7 +108,11 @@ fn cmd_transcribe(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.
         std.sys.Stdio.eprintln("kiri-asr transcribe: missing input audio file")
         return 2
     }
-    if batch_size > 1 && files.len() > 1 {
+    if cfg.provider == "hybrid" && files.len() > 1 {
+        if !workers_set { workers = Ort.num_cpus() }
+        if !batch_set { batch_size = 32 }
+    }
+    if (batch_size > 1 || cfg.provider == "hybrid") && files.len() > 1 {
         cfg.dynamic_batch = true
     }
 
@@ -374,6 +382,8 @@ fn cmd_benchmark(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.E
     let trials: u64 = 3
     let batch_size: u64 = 1
     let workers: i32 = 1
+    let workers_set = false
+    let batch_set = false
     let as_json = false
     let i: u64 = 1
     while i < args.len() {
@@ -394,9 +404,11 @@ fn cmd_benchmark(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.E
         } else if a == "--workers" && i + 1 < args.len() {
             i += 1
             workers = parse_workers_arg(args[i])?
+            workers_set = true
         } else if a == "--batch" && i + 1 < args.len() {
             i += 1
             batch_size = std.num.parse_u64(args[i])?
+            batch_set = true
         } else if a == "--trials" && i + 1 < args.len() {
             i += 1
             trials = std.num.parse_u64(args[i])?
@@ -416,7 +428,11 @@ fn cmd_benchmark(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.E
         std.sys.Stdio.eprintln("kiri-asr benchmark: missing fixtures directory")
         return 2
     }
-    if batch_size > 1 {
+    if cfg.provider == "hybrid" {
+        if !workers_set { workers = Ort.num_cpus() }
+        if !batch_set { batch_size = 32 }
+    }
+    if batch_size > 1 || cfg.provider == "hybrid" {
         cfg.dynamic_batch = true
     }
 
@@ -514,7 +530,9 @@ fn cmd_benchmark(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.E
             let joined = std.text.join(item_jsons, ",")
             std.sys.Stdio.write_out("{\"load_ms\":${fmt_f64_2(load_ms)},\"workers\":$workers,\"batch_size\":$batch_size,\"total_audio_s\":${fmt_f64_2(total_audio_s)},\"total_wall_s\":${fmt_f64_4(avg_wall_s)},\"overall_rtf\":${fmt_f64_4(overall_rtf)},\"audio_s_per_wall_s\":${fmt_f64_2(x_rt)},\"cpu_utilization_pct\":${fmt_f64_2(cpu_pct)},\"peak_rss_mb\":${fmt_f64_2(rss_kb.to_f64() / 1024.0)},\"items\":[$joined]}\n")?
         } else {
-            std.sys.Stdio.write_out("PARALLEL(W=$workers,B=$batch_size): load=${fmt_f64_2(load_ms)}ms audio=${fmt_f64_2(total_audio_s)}s wall=${fmt_f64_4(avg_wall_s)}s rtf=${fmt_f64_4(overall_rtf)} (${fmt_f64_2(x_rt)}x RT) cpu=${fmt_f64_2(cpu_pct)}% rss=${fmt_f64_2(rss_kb.to_f64() / 1024.0)}MB\n")?
+            let nf = last_res.len().to_f64()
+            let p0 = last_res[0].profile
+            std.sys.Stdio.write_out("PARALLEL(W=$workers,B=$batch_size): load=${fmt_f64_2(load_ms)}ms audio=${fmt_f64_2(total_audio_s)}s wall=${fmt_f64_4(avg_wall_s)}s rtf=${fmt_f64_4(overall_rtf)} (${fmt_f64_2(x_rt)}x RT) cpu=${fmt_f64_2(cpu_pct)}% rss=${fmt_f64_2(rss_kb.to_f64() / 1024.0)}MB [fbank=${fmt_f64_2(p0.fbank_ms * nf)}ms enc=${fmt_f64_2(p0.encoder_ms * nf)}ms dec=${fmt_f64_2(p0.decoder_ms * nf)}ms join=${fmt_f64_2(p0.joiner_ms * nf)}ms]\n")?
         }
         return 0
     }

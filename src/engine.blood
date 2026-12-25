@@ -24,7 +24,7 @@ pub struct RecognizerConfig {
     pub decoding_method: str    // "greedy_search" or "modified_beam_search"
     pub blank_penalty: f32      // default 0.0
     pub max_active_paths: u64   // default 4
-    pub provider: str           // "cpu", "metal", "coreml", "cuda", "tensorrt"
+    pub provider: str           // "cpu", "metal", "hybrid", "coreml", "cuda", "tensorrt"
     pub endpointing: bool       // default false
     pub endpoint_silence: f64   // default 1.2
     pub disable_spinning: bool  // default true (prevents ORT intra-op spin contention)
@@ -208,7 +208,7 @@ pub fn Recognizer.new(cfg: RecognizerConfig) -> Recognizer needs { std.sys.Fs, O
         fail .InitFailed("failed to initialize ONNX Runtime environment")
     }
 
-    let provider_id: i32 = if cfg.provider == "coreml" { 1 } else if cfg.provider == "cuda" { 2 } else if cfg.provider == "metal" { 3 } else if cfg.provider == "tensorrt" { 4 } else { 0 }
+    let provider_id: i32 = if cfg.provider == "coreml" { 1 } else if cfg.provider == "cuda" { 2 } else if cfg.provider == "metal" { 3 } else if cfg.provider == "tensorrt" { 4 } else if cfg.provider == "hybrid" { 5 } else { 0 }
     let spin_flag: i32 = if cfg.disable_spinning { 1 } else { 0 }
 
     let model_h = provide { std.mem.Arena } {
@@ -944,19 +944,22 @@ pub fn Recognizer.transcribe_parallel_batched_audio(mut me: Recognizer, items: [
     }
     let t_all0 = std.perf.now_ns()
 
-    let all_feats = Vec.new<f32>()
     let feat_offsets = Vec.with_capacity<u64>(n_items)
     let all_nframes = Vec.with_capacity<u64>(n_items)
     let all_nchunks = Vec.with_capacity<u64>(n_items)
+    let all_n_out_frames = Vec.with_capacity<u64>(n_items)
     let out_offsets = Vec.with_capacity<u64>(n_items)
     let all_durs = Vec.with_capacity<f64>(n_items)
+    let sample_offsets = Vec.with_capacity<u64>(n_items)
+    let sample_lens = Vec.with_capacity<u64>(n_items)
 
     let min_tail = me.chunk_frames.to_f64() * 0.01 + 0.21
     let tail_s = if TAIL_PADDING_S > min_tail { TAIL_PADDING_S } else { min_tail }
     let chunk_out_elems = me.enc_out_frames * me.joiner_dim
+    let total_feat_elems: u64 = 0
     let total_out_elems: u64 = 0
+    let max_out_frames: u64 = 1
     let ns_resamp_total: u64 = 0
-    let ns_fbank_total: u64 = 0
 
     // Sort longest-first so long recordings start immediately on worker threads
     let order = Vec.with_capacity<u64>(n_items)
@@ -974,42 +977,84 @@ pub fn Recognizer.transcribe_parallel_batched_audio(mut me: Recognizer, items: [
         order[j] = key
     }
 
+    // Pack 16kHz PCM + tail padding into a flat buffer for multi-core C fbank
+    let est_samples: u64 = 0
+    for idx in 0..n_items {
+        est_samples += items[idx].samples.len() + 12000
+    }
+    let all_samples = Vec.with_capacity<f32>(est_samples)
+
     for oi in 0..n_items {
         let idx = order[oi]
         let sr = items[idx].sample_rate.to_u64()
         let dur_s = items[idx].samples.len().to_f64() / sr.to_f64()
         all_durs.push(dur_s)
         let tail_n = (tail_s * sr.to_f64()).to_u64()
-        let zeros = Vec.filled<f32>(tail_n, 0.0)
-        let fb = OnlineFbank.new()
-        let f_off = all_feats.len()
-        feat_offsets.push(f_off)
+        let s_off = all_samples.len()
+        sample_offsets.push(s_off)
 
         if sr == SAMPLE_RATE {
-            let tf = std.perf.now_ns()
-            fb.feed(me.fbank_tables, items[idx].samples.view_of(), mut all_feats)
-            fb.feed(me.fbank_tables, zeros.view_of(), mut all_feats)
-            fb.flush(me.fbank_tables, mut all_feats)
-            ns_fbank_total += std.perf.now_ns() - tf
+            let src = items[idx].samples.view_of()
+            for k in 0..src.len() {
+                all_samples.push(src[k])
+            }
+            for _ in 0..tail_n {
+                all_samples.push(0.0)
+            }
         } else {
             let tr = std.perf.now_ns()
+            let zeros = Vec.filled<f32>(tail_n, 0.0)
             let resamp = Resampler.new(sr, SAMPLE_RATE)
             let tmp = Vec.with_capacity<f32>(items[idx].samples.len() / 2 + 4096)
             resamp.feed(items[idx].samples.view_of(), mut tmp)
             resamp.feed(zeros.view_of(), mut tmp)
             resamp.flush(mut tmp)
             ns_resamp_total += std.perf.now_ns() - tr
-            let tf = std.perf.now_ns()
-            fb.feed(me.fbank_tables, tmp.view_of(), mut all_feats)
-            fb.flush(me.fbank_tables, mut all_feats)
-            ns_fbank_total += std.perf.now_ns() - tf
+            for k in 0..tmp.len() {
+                all_samples.push(tmp[k])
+            }
         }
-        let nf = (all_feats.len() - f_off) / NUM_MEL
+        let slen = all_samples.len() - s_off
+        sample_lens.push(slen)
+        let nf: u64 = if slen > 0 { (slen + SHIFT_LEN / 2) / SHIFT_LEN } else { 0 }
         all_nframes.push(nf)
+        feat_offsets.push(total_feat_elems)
+        total_feat_elems += nf * NUM_MEL
         let nc: u64 = if nf >= me.chunk_frames { 1 + (nf - me.chunk_frames) / me.chunk_shift } else { 0 }
         all_nchunks.push(nc)
+        let n_out = nc * me.enc_out_frames
+        all_n_out_frames.push(n_out)
+        if n_out > max_out_frames {
+            max_out_frames = n_out
+        }
         out_offsets.push(total_out_elems)
         total_out_elems += nc * chunk_out_elems
+    }
+
+    let all_feats = Vec.filled<f32>(if total_feat_elems > 0 { total_feat_elems } else { 1 }, 0.0)
+    let cpu_w = Ort.num_cpus()
+    let t_fb0 = std.perf.now_ns()
+    let fb_rc = Ort.parallel_fbank(
+        cpu_w,
+        all_samples.view_of(),
+        sample_offsets.view_of(),
+        sample_lens.view_of(),
+        all_nframes.view_of(),
+        feat_offsets.view_of(),
+        mut all_feats.items.slice_mut(0, all_feats.len()),
+        me.fbank_tables.window.view_of(),
+        me.fbank_tables.bit_rev256.view_of(),
+        me.fbank_tables.tw256_re.view_of(),
+        me.fbank_tables.tw256_im.view_of(),
+        me.fbank_tables.unp_re.view_of(),
+        me.fbank_tables.unp_im.view_of(),
+        me.fbank_tables.mel_start.view_of(),
+        me.fbank_tables.mel_off.view_of(),
+        me.fbank_tables.mel_w.view_of()
+    )
+    let ns_fbank_total = std.perf.now_ns() - t_fb0
+    if fb_rc < 0 {
+        fail .InferenceFailed("parallel fbank extraction failed")
     }
 
     let all_enc_out = Vec.filled<f32>(if total_out_elems > 0 { total_out_elems } else { 1 }, 0.0)
@@ -1029,33 +1074,59 @@ pub fn Recognizer.transcribe_parallel_batched_audio(mut me: Recognizer, items: [
         fail .InferenceFailed("parallel encoder inference failed")
     }
 
-    let dec_s = me.create_stream()?
-    defer { dec_s.destroy() }
-
     let out_texts = Vec.with_capacity<str>(n_items)
     let orig_durs = Vec.filled<f64>(n_items, 0.0)
     for _ in 0..n_items {
         out_texts.push("")
     }
+    let ns_dec_total: u64 = 0
+    let ns_join_total: u64 = 0
 
-    for oi in 0..n_items {
-        let orig_idx = order[oi]
-        orig_durs[orig_idx] = all_durs[oi]
-        let nc = all_nchunks[oi]
-        let n_frames_out = nc * me.enc_out_frames
-        let base = out_offsets[oi]
-        let hyps = make_initial_hyps(me.context_size)
-        for fi in 0..n_frames_out {
-            let off = base + fi * me.joiner_dim
-            let enc_slice = all_enc_out.items.slice(off, off + me.joiner_dim)
-            if me.decoding_method == "greedy_search" {
-                me.greedy_step_hyps(mut dec_s, enc_slice, mut hyps)?
-            } else {
+    if me.decoding_method == "greedy_search" {
+        let out_tokens = Vec.filled<i64>(n_items * max_out_frames, 0)
+        let out_tok_lens = Vec.filled<u64>(n_items, 0)
+        let t_j0 = std.perf.now_ns()
+        let drc = Ort.parallel_greedy_decode(
+            me.model_h,
+            cpu_w,
+            me.blank_penalty,
+            all_enc_out.view_of(),
+            out_offsets.view_of(),
+            all_n_out_frames.view_of(),
+            mut out_tokens.items.slice_mut(0, out_tokens.len()),
+            mut out_tok_lens.items.slice_mut(0, out_tok_lens.len()),
+            max_out_frames
+        )
+        ns_join_total = std.perf.now_ns() - t_j0
+        if drc < 0 {
+            fail .InferenceFailed("parallel greedy decode failed")
+        }
+        for oi in 0..n_items {
+            let orig_idx = order[oi]
+            orig_durs[orig_idx] = all_durs[oi]
+            let tlen = out_tok_lens[oi]
+            let tbase = oi * max_out_frames
+            out_texts[orig_idx] = me.vocab.decode(out_tokens.items.slice(tbase, tbase + tlen), 0)
+        }
+    } else {
+        let dec_s = me.create_stream()?
+        defer { dec_s.destroy() }
+        for oi in 0..n_items {
+            let orig_idx = order[oi]
+            orig_durs[orig_idx] = all_durs[oi]
+            let n_frames_out = all_n_out_frames[oi]
+            let base = out_offsets[oi]
+            let hyps = make_initial_hyps(me.context_size)
+            for fi in 0..n_frames_out {
+                let off = base + fi * me.joiner_dim
+                let enc_slice = all_enc_out.items.slice(off, off + me.joiner_dim)
                 me.beam_step_hyps(mut dec_s, enc_slice, mut hyps)?
             }
+            let bidx = best_hyp_index(hyps.view_of())
+            out_texts[orig_idx] = me.vocab.decode(hyps[bidx].tokens.view_of(), me.context_size)
         }
-        let bidx = best_hyp_index(hyps.view_of())
-        out_texts[orig_idx] = me.vocab.decode(hyps[bidx].tokens.view_of(), me.context_size)
+        ns_dec_total = dec_s.ns_decoder
+        ns_join_total = dec_s.ns_joiner
     }
 
     let elapsed_total_s = (std.perf.now_ns() - t_all0).to_f64() / 1e9
@@ -1074,11 +1145,11 @@ pub fn Recognizer.transcribe_parallel_batched_audio(mut me: Recognizer, items: [
                 resample_ms: (ns_resamp_total.to_f64() / 1e6) / nf_items
                 fbank_ms: (ns_fbank_total.to_f64() / 1e6) / nf_items
                 encoder_ms: (ns_enc_total.to_f64() / 1e6) / nf_items
-                decoder_ms: (dec_s.ns_decoder.to_f64() / 1e6) / nf_items
-                joiner_ms: (dec_s.ns_joiner.to_f64() / 1e6) / nf_items
+                decoder_ms: (ns_dec_total.to_f64() / 1e6) / nf_items
+                joiner_ms: (ns_join_total.to_f64() / 1e6) / nf_items
                 enc_calls: 0
-                dec_calls: dec_s.dec_calls
-                join_calls: dec_s.join_calls
+                dec_calls: 0
+                join_calls: 0
             }
         })
     }
