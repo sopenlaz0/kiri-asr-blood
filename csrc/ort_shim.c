@@ -74,6 +74,7 @@ typedef struct {
     char* join_path;
     char* model_dir;
     int32_t provider_id;     // 0=cpu, 1=coreml, 2=cuda, 3=metal, 4=tensorrt, 5=hybrid
+    int32_t cuda_ep_active;  // 1 if encoder session initialized with CUDA/TensorRT EP
     int32_t saved_threads;
     int32_t saved_spin;
     int32_t saved_opt;
@@ -107,9 +108,25 @@ typedef struct {
 } KiriOrtModel;
 
 typedef struct {
+    int active;
+    OrtSession* sess;
+    OrtMemoryInfo* mem_info;
+    OrtAllocator* alloc;
+    OrtIoBinding* bindings[2];
+    OrtValue* gpu_x_val;
+    OrtValue* gpu_out_val;
+    void* gpu_x_ptr;
+    void* gpu_out_ptr;
+    size_t x_bytes;
+    size_t out_bytes;
+    void* gpu_ptrs[2][KIRI_MAX_STATE_TENSORS];
+} KiriCudaIoState;
+
+typedef struct {
     KiriOrtModel* model;
     uint64_t mps_handle;
     int mps_needs_reset;
+    KiriCudaIoState cuda_io;
     void* state_bufs[2][KIRI_MAX_STATE_TENSORS];
     OrtValue* state_vals[2][KIRI_MAX_STATE_TENSORS];
     int active_bank;
@@ -138,6 +155,7 @@ typedef struct {
     KiriOrtModel* model;
     int32_t batch_size;
     uint64_t mps_handle;
+    KiriCudaIoState cuda_io;
     void* state_bufs[2][KIRI_MAX_STATE_TENSORS];
     OrtValue* state_vals[2][KIRI_MAX_STATE_TENSORS];
     int active_bank;
@@ -290,6 +308,46 @@ static void init_accel_lib_once(void) {
 
 static void load_accel_lib(void) {
     pthread_once(&g_accel_once, init_accel_lib_once);
+}
+
+// Optional dynamic CUDA runtime loader (zero CUDA headers/libs at build time)
+typedef int (*CudaMemsetFn)(void*, int, size_t);
+typedef int (*CudaMemset2DFn)(void*, size_t, int, size_t, size_t);
+typedef int (*CudaMemcpyFn)(void*, const void*, size_t, int);
+typedef int (*CudaDeviceSynchronizeFn)(void);
+
+static pthread_once_t g_cudart_once = PTHREAD_ONCE_INIT;
+static void* g_cudart_dl = NULL;
+static CudaMemsetFn g_cuda_memset = NULL;
+static CudaMemset2DFn g_cuda_memset_2d = NULL;
+static CudaMemcpyFn g_cuda_memcpy = NULL;
+static CudaDeviceSynchronizeFn g_cuda_device_sync = NULL;
+
+static void init_cudart_lib_once(void) {
+#if !defined(__APPLE__)
+    const char* candidates[2] = {"libcudart.so.12", "libcudart.so"};
+    for (int i = 0; i < 2; i++) {
+        void* dl = dlopen(candidates[i], RTLD_NOW | RTLD_LOCAL);
+        if (dl) {
+            CudaMemsetFn ms = (CudaMemsetFn)dlsym(dl, "cudaMemset");
+            CudaMemcpyFn mc = (CudaMemcpyFn)dlsym(dl, "cudaMemcpy");
+            if (ms && mc) {
+                g_cudart_dl = dl;
+                g_cuda_memset = ms;
+                g_cuda_memset_2d = (CudaMemset2DFn)dlsym(dl, "cudaMemset2D");
+                g_cuda_memcpy = mc;
+                g_cuda_device_sync = (CudaDeviceSynchronizeFn)dlsym(dl, "cudaDeviceSynchronize");
+                return;
+            }
+            dlclose(dl);
+        }
+    }
+#endif
+}
+
+static int load_cuda_rt(void) {
+    pthread_once(&g_cudart_once, init_cudart_lib_once);
+    return (g_cuda_memset && g_cuda_memcpy) ? 0 : -1;
 }
 
 // Minimal ONNX protobuf reader for FP32 decoder.onnx and joiner.onnx weights
@@ -741,6 +799,8 @@ uint64_t kiri_ort_model_load(
             fprintf(stderr, "kiri-asr: %s encoder session failed: %s (falling back to CPU)\n", ep_label, api->GetErrorMessage(est));
             api->ReleaseStatus(est);
             if (check_status(api, api->CreateSession(env->env, enc_path, so, &m->enc_sess), m->last_error, sizeof(m->last_error)) != 0) goto fail;
+        } else if (provider_id == 2 || provider_id == 4) {
+            m->cuda_ep_active = 1;
         }
     } else {
         if (check_status(api, api->CreateSession(env->env, enc_path, so, &m->enc_sess), m->last_error, sizeof(m->last_error)) != 0) goto fail;
@@ -982,29 +1042,150 @@ int32_t kiri_ort_model_context_size(uint64_t h) { return h ? ((KiriOrtModel*)(ui
 int32_t kiri_ort_model_vocab_size(uint64_t h)   { return h ? ((KiriOrtModel*)(uintptr_t)h)->vocab_size : 0; }
 int32_t kiri_ort_model_joiner_dim(uint64_t h)   { return h ? ((KiriOrtModel*)(uintptr_t)h)->joiner_dim : 0; }
 
-uint64_t kiri_ort_stream_create(uint64_t model_h) {
+static void cuda_io_destroy(
+    KiriCudaIoState* cio,
+    const OrtApi* api,
+    size_t num_states,
+    OrtValue* state_vals[2][KIRI_MAX_STATE_TENSORS]
+) {
+    if (!cio) return;
+    for (int b = 0; b < 2; b++) {
+        if (cio->bindings[b]) {
+            api->ReleaseIoBinding(cio->bindings[b]);
+            cio->bindings[b] = NULL;
+        }
+    }
+    if (cio->gpu_out_val) {
+        api->ReleaseValue(cio->gpu_out_val);
+        cio->gpu_out_val = NULL;
+    }
+    if (cio->gpu_x_val) {
+        api->ReleaseValue(cio->gpu_x_val);
+        cio->gpu_x_val = NULL;
+    }
+    cio->gpu_x_ptr = NULL;
+    cio->gpu_out_ptr = NULL;
+    for (int b = 0; b < 2; b++) {
+        for (size_t i = 0; i < num_states; i++) {
+            if (state_vals[b][i]) {
+                api->ReleaseValue(state_vals[b][i]);
+                state_vals[b][i] = NULL;
+            }
+            cio->gpu_ptrs[b][i] = NULL;
+        }
+    }
+    if (cio->alloc) {
+        api->ReleaseAllocator(cio->alloc);
+        cio->alloc = NULL;
+    }
+    if (cio->mem_info) {
+        api->ReleaseMemoryInfo(cio->mem_info);
+        cio->mem_info = NULL;
+    }
+    cio->sess = NULL;
+    cio->active = 0;
+}
+
+static int cuda_io_init(
+    KiriCudaIoState* cio,
+    KiriOrtModel* m,
+    OrtSession* sess,
+    int32_t batch_size,
+    OrtValue* state_vals[2][KIRI_MAX_STATE_TENSORS]
+) {
+    if (!cio || !m || !sess) return -1;
+    if (load_cuda_rt() != 0) return -1;
+    const OrtApi* api = m->env->api;
+    memset(cio, 0, sizeof(*cio));
+
+    OrtStatus* st = api->CreateMemoryInfo("Cuda", OrtArenaAllocator, 0, OrtMemTypeDefault, &cio->mem_info);
+    if (st != NULL) { api->ReleaseStatus(st); goto fail; }
+
+    st = api->CreateAllocator(sess, cio->mem_info, &cio->alloc);
+    if (st != NULL) { api->ReleaseStatus(st); goto fail; }
+
+    {
+        int64_t x_dims[3] = {batch_size, m->chunk_frames, 80};
+        cio->x_bytes = (size_t)batch_size * (size_t)m->chunk_frames * 80 * sizeof(float);
+        st = api->CreateTensorAsOrtValue(cio->alloc, x_dims, 3, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &cio->gpu_x_val);
+        if (st != NULL) { api->ReleaseStatus(st); goto fail; }
+        st = api->GetTensorMutableData(cio->gpu_x_val, &cio->gpu_x_ptr);
+        if (st != NULL || !cio->gpu_x_ptr) { if (st) api->ReleaseStatus(st); goto fail; }
+
+        int64_t out_dims[3] = {batch_size, m->enc_out_frames, m->joiner_dim};
+        cio->out_bytes = (size_t)batch_size * (size_t)m->enc_out_frames * (size_t)m->joiner_dim * sizeof(float);
+        st = api->CreateTensorAsOrtValue(cio->alloc, out_dims, 3, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &cio->gpu_out_val);
+        if (st != NULL) { api->ReleaseStatus(st); goto fail; }
+        st = api->GetTensorMutableData(cio->gpu_out_val, &cio->gpu_out_ptr);
+        if (st != NULL || !cio->gpu_out_ptr) { if (st) api->ReleaseStatus(st); goto fail; }
+    }
+
+    for (int b = 0; b < 2; b++) {
+        for (size_t i = 0; i < m->num_states; i++) {
+            StateSpec* sp = &m->states[i];
+            int64_t dims[8];
+            memcpy(dims, sp->dims, sizeof(dims));
+            if (batch_size > 1) {
+                int axis = sp->batch_axis >= 0 ? sp->batch_axis : 0;
+                dims[axis] = (int64_t)batch_size;
+            }
+            size_t total_bytes = sp->byte_size * (size_t)(batch_size > 1 ? batch_size : 1);
+            st = api->CreateTensorAsOrtValue(
+                cio->alloc, dims, sp->ndims, sp->elem_type, &state_vals[b][i]
+            );
+            if (st != NULL) { api->ReleaseStatus(st); goto fail; }
+
+            void* dev_ptr = NULL;
+            st = api->GetTensorMutableData(state_vals[b][i], &dev_ptr);
+            if (st != NULL || !dev_ptr) {
+                if (st) api->ReleaseStatus(st);
+                goto fail;
+            }
+            if (g_cuda_memset(dev_ptr, 0, total_bytes) != 0) goto fail;
+            cio->gpu_ptrs[b][i] = dev_ptr;
+        }
+    }
+    if (g_cuda_device_sync) g_cuda_device_sync();
+
+    for (int b = 0; b < 2; b++) {
+        int cur = b;
+        int nxt = b ^ 1;
+        st = api->CreateIoBinding(sess, &cio->bindings[b]);
+        if (st != NULL) { api->ReleaseStatus(st); goto fail; }
+
+        st = api->BindInput(cio->bindings[b], m->enc_x_name, cio->gpu_x_val);
+        if (st != NULL) { api->ReleaseStatus(st); goto fail; }
+        st = api->BindOutput(cio->bindings[b], m->enc_out_name, cio->gpu_out_val);
+        if (st != NULL) { api->ReleaseStatus(st); goto fail; }
+
+        for (size_t i = 0; i < m->num_states; i++) {
+            st = api->BindInput(cio->bindings[b], m->enc_in_names[i + 1], state_vals[cur][i]);
+            if (st != NULL) { api->ReleaseStatus(st); goto fail; }
+            st = api->BindOutput(cio->bindings[b], m->enc_out_names[i + 1], state_vals[nxt][i]);
+            if (st != NULL) { api->ReleaseStatus(st); goto fail; }
+        }
+    }
+
+    cio->sess = sess;
+    cio->active = 1;
+    return 0;
+
+fail:
+    cuda_io_destroy(cio, api, m->num_states, state_vals);
+    return -1;
+}
+
+static uint64_t kiri_ort_stream_create_with_sess(uint64_t model_h, OrtSession* enc_sess) {
     if (!model_h) return 0;
     KiriOrtModel* m = (KiriOrtModel*)(uintptr_t)model_h;
     const OrtApi* api = m->env->api;
     OrtMemoryInfo* mem = m->env->mem_info;
+    if (!enc_sess) enc_sess = m->enc_sess;
 
     KiriOrtStream* s = (KiriOrtStream*)calloc(1, sizeof(KiriOrtStream));
     if (!s) return 0;
     s->model = m;
     s->active_bank = 0;
-
-    for (int b = 0; b < 2; b++) {
-        for (size_t i = 0; i < m->num_states; i++) {
-            StateSpec* sp = &m->states[i];
-            void* buf = calloc(1, sp->byte_size);
-            if (!buf) goto fail;
-            s->state_bufs[b][i] = buf;
-            OrtStatus* st = api->CreateTensorWithDataAsOrtValue(
-                mem, buf, sp->byte_size, sp->dims, sp->ndims, sp->elem_type, &s->state_vals[b][i]
-            );
-            if (st != NULL) { api->ReleaseStatus(st); goto fail; }
-        }
-    }
 
     {
         size_t x_elems = (size_t)m->chunk_frames * 80;
@@ -1022,6 +1203,25 @@ uint64_t kiri_ort_stream_create(uint64_t model_h) {
             mem, s->enc_out_buf, out_elems * sizeof(float), out_dims, 3, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &s->enc_out_val
         );
         if (st != NULL) { api->ReleaseStatus(st); goto fail; }
+    }
+
+    int cuda_ok = 0;
+    if ((m->provider_id == 2 || m->provider_id == 4) && m->cuda_ep_active && enc_sess) {
+        cuda_ok = (cuda_io_init(&s->cuda_io, m, enc_sess, 1, s->state_vals) == 0);
+    }
+    if (!cuda_ok) {
+        for (int b = 0; b < 2; b++) {
+            for (size_t i = 0; i < m->num_states; i++) {
+                StateSpec* sp = &m->states[i];
+                void* buf = calloc(1, sp->byte_size);
+                if (!buf) goto fail;
+                s->state_bufs[b][i] = buf;
+                OrtStatus* st = api->CreateTensorWithDataAsOrtValue(
+                    mem, buf, sp->byte_size, sp->dims, sp->ndims, sp->elem_type, &s->state_vals[b][i]
+                );
+                if (st != NULL) { api->ReleaseStatus(st); goto fail; }
+            }
+        }
     }
 
     {
@@ -1073,18 +1273,28 @@ fail:
     if (s->dec_y_val) api->ReleaseValue(s->dec_y_val);
     free(s->dec_out_buf);
     free(s->dec_y_buf);
+    if (s->cuda_io.active) {
+        cuda_io_destroy(&s->cuda_io, api, m->num_states, s->state_vals);
+    } else {
+        for (int b = 0; b < 2; b++) {
+            for (size_t i = 0; i < m->num_states; i++) {
+                if (s->state_vals[b][i]) api->ReleaseValue(s->state_vals[b][i]);
+                free(s->state_bufs[b][i]);
+            }
+        }
+    }
     if (s->enc_out_val) api->ReleaseValue(s->enc_out_val);
     if (s->enc_x_val) api->ReleaseValue(s->enc_x_val);
     free(s->enc_out_buf);
     free(s->enc_x_buf);
-    for (int b = 0; b < 2; b++) {
-        for (size_t i = 0; i < m->num_states; i++) {
-            if (s->state_vals[b][i]) api->ReleaseValue(s->state_vals[b][i]);
-            free(s->state_bufs[b][i]);
-        }
-    }
     free(s);
     return 0;
+}
+
+uint64_t kiri_ort_stream_create(uint64_t model_h) {
+    if (!model_h) return 0;
+    KiriOrtModel* m = (KiriOrtModel*)(uintptr_t)model_h;
+    return kiri_ort_stream_create_with_sess(model_h, m->enc_sess);
 }
 
 void kiri_ort_stream_reset(uint64_t stream_h) {
@@ -1099,8 +1309,15 @@ void kiri_ort_stream_reset(uint64_t stream_h) {
         s->mps_needs_reset = 0;
     }
     s->active_bank = 0;
-    for (size_t i = 0; i < m->num_states; i++) {
-        memset(s->state_bufs[0][i], 0, m->states[i].byte_size);
+    if (s->cuda_io.active) {
+        for (size_t i = 0; i < m->num_states; i++) {
+            g_cuda_memset(s->cuda_io.gpu_ptrs[0][i], 0, m->states[i].byte_size);
+        }
+        if (g_cuda_device_sync) g_cuda_device_sync();
+    } else {
+        for (size_t i = 0; i < m->num_states; i++) {
+            memset(s->state_bufs[0][i], 0, m->states[i].byte_size);
+        }
     }
 }
 
@@ -1119,16 +1336,20 @@ void kiri_ort_stream_destroy(uint64_t stream_h) {
     if (s->dec_y_val) api->ReleaseValue(s->dec_y_val);
     free(s->dec_out_buf);
     free(s->dec_y_buf);
+    if (s->cuda_io.active) {
+        cuda_io_destroy(&s->cuda_io, api, m->num_states, s->state_vals);
+    } else {
+        for (int b = 0; b < 2; b++) {
+            for (size_t i = 0; i < m->num_states; i++) {
+                if (s->state_vals[b][i]) api->ReleaseValue(s->state_vals[b][i]);
+                free(s->state_bufs[b][i]);
+            }
+        }
+    }
     if (s->enc_out_val) api->ReleaseValue(s->enc_out_val);
     if (s->enc_x_val) api->ReleaseValue(s->enc_x_val);
     free(s->enc_out_buf);
     free(s->enc_x_buf);
-    for (int b = 0; b < 2; b++) {
-        for (size_t i = 0; i < m->num_states; i++) {
-            if (s->state_vals[b][i]) api->ReleaseValue(s->state_vals[b][i]);
-            free(s->state_bufs[b][i]);
-        }
-    }
     free(s);
 }
 
@@ -1164,29 +1385,38 @@ static int32_t stream_encode_chunk_with_sess(
         }
     }
 
-    memcpy(s->enc_x_buf, feats, expected_in * sizeof(float));
-
     int cur = s->active_bank;
     int nxt = cur ^ 1;
-    const OrtValue* inputs[KIRI_MAX_STATE_TENSORS + 1];
-    OrtValue* outputs[KIRI_MAX_STATE_TENSORS + 1];
+    if (s->cuda_io.active && sess == s->cuda_io.sess) {
+        if (g_cuda_memcpy(s->cuda_io.gpu_x_ptr, feats, expected_in * sizeof(float), 1) != 0) return -3;
+        OrtIoBinding* io = s->cuda_io.bindings[cur];
+        OrtStatus* st = api->RunWithBinding(sess, NULL, io);
+        if (check_status(api, st, s->last_error, sizeof(s->last_error)) != 0) return -3;
+        st = api->SynchronizeBoundOutputs(io);
+        if (check_status(api, st, s->last_error, sizeof(s->last_error)) != 0) return -3;
+        if (g_cuda_memcpy(enc_out, s->cuda_io.gpu_out_ptr, expected_out * sizeof(float), 2) != 0) return -3;
+    } else {
+        memcpy(s->enc_x_buf, feats, expected_in * sizeof(float));
+        const OrtValue* inputs[KIRI_MAX_STATE_TENSORS + 1];
+        OrtValue* outputs[KIRI_MAX_STATE_TENSORS + 1];
 
-    inputs[0] = s->enc_x_val;
-    outputs[0] = s->enc_out_val;
-    for (size_t i = 0; i < m->num_states; i++) {
-        inputs[i + 1] = s->state_vals[cur][i];
-        outputs[i + 1] = s->state_vals[nxt][i];
+        inputs[0] = s->enc_x_val;
+        outputs[0] = s->enc_out_val;
+        for (size_t i = 0; i < m->num_states; i++) {
+            inputs[i + 1] = s->state_vals[cur][i];
+            outputs[i + 1] = s->state_vals[nxt][i];
+        }
+
+        OrtStatus* st = api->Run(
+            sess, NULL,
+            m->enc_in_names, inputs, m->num_states + 1,
+            m->enc_out_names, m->num_states + 1, outputs
+        );
+        if (check_status(api, st, s->last_error, sizeof(s->last_error)) != 0) return -3;
+        memcpy(enc_out, s->enc_out_buf, expected_out * sizeof(float));
     }
 
-    OrtStatus* st = api->Run(
-        sess, NULL,
-        m->enc_in_names, inputs, m->num_states + 1,
-        m->enc_out_names, m->num_states + 1, outputs
-    );
-    if (check_status(api, st, s->last_error, sizeof(s->last_error)) != 0) return -3;
-
     s->active_bank = nxt;
-    memcpy(enc_out, s->enc_out_buf, expected_out * sizeof(float));
     return m->enc_out_frames;
 }
 
@@ -1204,11 +1434,17 @@ int32_t kiri_ort_stream_encode_chunk(
 // Dynamic multi-stream batched encoder (N concurrent streams per ORT Run call)
 // ============================================================================
 
-static uint64_t kiri_ort_batch_create_ex(uint64_t model_h, int32_t batch_size, int32_t force_cpu) {
+static uint64_t kiri_ort_batch_create_with_sess(
+    uint64_t model_h,
+    int32_t batch_size,
+    int32_t force_cpu,
+    OrtSession* enc_sess
+) {
     if (!model_h || batch_size <= 0 || batch_size > KIRI_MAX_BATCH) return 0;
     KiriOrtModel* m = (KiriOrtModel*)(uintptr_t)model_h;
     const OrtApi* api = m->env->api;
     OrtMemoryInfo* mem = m->env->mem_info;
+    if (!enc_sess) enc_sess = m->enc_sess;
 
     KiriOrtBatch* bt = (KiriOrtBatch*)calloc(1, sizeof(KiriOrtBatch));
     if (!bt) return 0;
@@ -1222,24 +1458,6 @@ static uint64_t kiri_ort_batch_create_ex(uint64_t model_h, int32_t batch_size, i
             g_mps_reset_all(bt->mps_handle);
             pthread_mutex_unlock(&m->mps_mu);
             return (uint64_t)(uintptr_t)bt;
-        }
-    }
-
-    for (int b = 0; b < 2; b++) {
-        for (size_t i = 0; i < m->num_states; i++) {
-            StateSpec* sp = &m->states[i];
-            int64_t dims[8];
-            memcpy(dims, sp->dims, sizeof(dims));
-            int axis = sp->batch_axis >= 0 ? sp->batch_axis : 0;
-            dims[axis] = (int64_t)batch_size;
-            size_t total_bytes = sp->byte_size * (size_t)batch_size;
-            void* buf = calloc(1, total_bytes);
-            if (!buf) goto fail;
-            bt->state_bufs[b][i] = buf;
-            OrtStatus* st = api->CreateTensorWithDataAsOrtValue(
-                mem, buf, total_bytes, dims, sp->ndims, sp->elem_type, &bt->state_vals[b][i]
-            );
-            if (st != NULL) { api->ReleaseStatus(st); goto fail; }
         }
     }
 
@@ -1261,25 +1479,55 @@ static uint64_t kiri_ort_batch_create_ex(uint64_t model_h, int32_t batch_size, i
         if (st != NULL) { api->ReleaseStatus(st); goto fail; }
     }
 
+    int cuda_ok = 0;
+    if (!force_cpu && (m->provider_id == 2 || m->provider_id == 4) && m->cuda_ep_active && enc_sess) {
+        cuda_ok = (cuda_io_init(&bt->cuda_io, m, enc_sess, batch_size, bt->state_vals) == 0);
+    }
+    if (!cuda_ok) {
+        for (int b = 0; b < 2; b++) {
+            for (size_t i = 0; i < m->num_states; i++) {
+                StateSpec* sp = &m->states[i];
+                int64_t dims[8];
+                memcpy(dims, sp->dims, sizeof(dims));
+                int axis = sp->batch_axis >= 0 ? sp->batch_axis : 0;
+                dims[axis] = (int64_t)batch_size;
+                size_t total_bytes = sp->byte_size * (size_t)batch_size;
+                void* buf = calloc(1, total_bytes);
+                if (!buf) goto fail;
+                bt->state_bufs[b][i] = buf;
+                OrtStatus* st = api->CreateTensorWithDataAsOrtValue(
+                    mem, buf, total_bytes, dims, sp->ndims, sp->elem_type, &bt->state_vals[b][i]
+                );
+                if (st != NULL) { api->ReleaseStatus(st); goto fail; }
+            }
+        }
+    }
+
     return (uint64_t)(uintptr_t)bt;
 
 fail:
+    if (bt->cuda_io.active) {
+        cuda_io_destroy(&bt->cuda_io, api, m->num_states, bt->state_vals);
+    } else {
+        for (int b = 0; b < 2; b++) {
+            for (size_t i = 0; i < m->num_states; i++) {
+                if (bt->state_vals[b][i]) api->ReleaseValue(bt->state_vals[b][i]);
+                free(bt->state_bufs[b][i]);
+            }
+        }
+    }
     if (bt->enc_out_val) api->ReleaseValue(bt->enc_out_val);
     if (bt->enc_x_val) api->ReleaseValue(bt->enc_x_val);
     free(bt->enc_out_buf);
     free(bt->enc_x_buf);
-    for (int b = 0; b < 2; b++) {
-        for (size_t i = 0; i < m->num_states; i++) {
-            if (bt->state_vals[b][i]) api->ReleaseValue(bt->state_vals[b][i]);
-            free(bt->state_bufs[b][i]);
-        }
-    }
     free(bt);
     return 0;
 }
 
 uint64_t kiri_ort_batch_create(uint64_t model_h, int32_t batch_size) {
-    return kiri_ort_batch_create_ex(model_h, batch_size, 0);
+    if (!model_h) return 0;
+    KiriOrtModel* m = (KiriOrtModel*)(uintptr_t)model_h;
+    return kiri_ort_batch_create_with_sess(model_h, batch_size, 0, m->enc_sess);
 }
 
 void kiri_ort_batch_reset_slot(uint64_t batch_h, int32_t slot_idx) {
@@ -1306,10 +1554,26 @@ void kiri_ort_batch_reset_slot(uint64_t batch_h, int32_t slot_idx) {
         size_t inner = 1;
         for (size_t d = (size_t)axis + 1; d < sp->ndims; d++) inner *= (size_t)sp->dims[d];
         size_t inner_bytes = inner * esz;
-        uint8_t* base = (uint8_t*)bt->state_bufs[cur][i];
-        for (size_t o = 0; o < outer; o++) {
-            memset(base + (o * N + slot) * inner_bytes, 0, inner_bytes);
+        if (bt->cuda_io.active) {
+            uint8_t* base = (uint8_t*)bt->cuda_io.gpu_ptrs[cur][i];
+            if (outer == 1) {
+                g_cuda_memset(base + slot * inner_bytes, 0, inner_bytes);
+            } else if (g_cuda_memset_2d) {
+                g_cuda_memset_2d(base + slot * inner_bytes, N * inner_bytes, 0, inner_bytes, outer);
+            } else {
+                for (size_t o = 0; o < outer; o++) {
+                    g_cuda_memset(base + (o * N + slot) * inner_bytes, 0, inner_bytes);
+                }
+            }
+        } else {
+            uint8_t* base = (uint8_t*)bt->state_bufs[cur][i];
+            for (size_t o = 0; o < outer; o++) {
+                memset(base + (o * N + slot) * inner_bytes, 0, inner_bytes);
+            }
         }
+    }
+    if (bt->cuda_io.active && g_cuda_device_sync) {
+        g_cuda_device_sync();
     }
 }
 
@@ -1318,16 +1582,20 @@ void kiri_ort_batch_destroy(uint64_t batch_h) {
     KiriOrtBatch* bt = (KiriOrtBatch*)(uintptr_t)batch_h;
     KiriOrtModel* m = bt->model;
     const OrtApi* api = m->env->api;
+    if (bt->cuda_io.active) {
+        cuda_io_destroy(&bt->cuda_io, api, m->num_states, bt->state_vals);
+    } else {
+        for (int b = 0; b < 2; b++) {
+            for (size_t i = 0; i < m->num_states; i++) {
+                if (bt->state_vals[b][i]) api->ReleaseValue(bt->state_vals[b][i]);
+                free(bt->state_bufs[b][i]);
+            }
+        }
+    }
     if (bt->enc_out_val) api->ReleaseValue(bt->enc_out_val);
     if (bt->enc_x_val) api->ReleaseValue(bt->enc_x_val);
     free(bt->enc_out_buf);
     free(bt->enc_x_buf);
-    for (int b = 0; b < 2; b++) {
-        for (size_t i = 0; i < m->num_states; i++) {
-            if (bt->state_vals[b][i]) api->ReleaseValue(bt->state_vals[b][i]);
-            free(bt->state_bufs[b][i]);
-        }
-    }
     free(bt);
 }
 
@@ -1354,26 +1622,37 @@ static int32_t batch_encode_chunk_with_sess(
         return rc >= 0 ? m->enc_out_frames : -3;
     }
 
-    memcpy(bt->enc_x_buf, feats, expected_in * sizeof(float));
-
     int cur = bt->active_bank;
     int nxt = cur ^ 1;
-    const OrtValue* inputs[KIRI_MAX_STATE_TENSORS + 1];
-    OrtValue* outputs[KIRI_MAX_STATE_TENSORS + 1];
+    if (bt->cuda_io.active && sess == bt->cuda_io.sess) {
+        if (g_cuda_memcpy(bt->cuda_io.gpu_x_ptr, feats, expected_in * sizeof(float), 1) != 0) return -3;
+        OrtIoBinding* io = bt->cuda_io.bindings[cur];
+        OrtStatus* st = api->RunWithBinding(sess, NULL, io);
+        if (check_status(api, st, bt->last_error, sizeof(bt->last_error)) != 0) return -3;
+        st = api->SynchronizeBoundOutputs(io);
+        if (check_status(api, st, bt->last_error, sizeof(bt->last_error)) != 0) return -3;
+        if (g_cuda_memcpy(enc_out, bt->cuda_io.gpu_out_ptr, expected_out * sizeof(float), 2) != 0) return -3;
+        bt->active_bank = nxt;
+        return m->enc_out_frames;
+    } else {
+        memcpy(bt->enc_x_buf, feats, expected_in * sizeof(float));
+        const OrtValue* inputs[KIRI_MAX_STATE_TENSORS + 1];
+        OrtValue* outputs[KIRI_MAX_STATE_TENSORS + 1];
 
-    inputs[0] = bt->enc_x_val;
-    outputs[0] = bt->enc_out_val;
-    for (size_t i = 0; i < m->num_states; i++) {
-        inputs[i + 1] = bt->state_vals[cur][i];
-        outputs[i + 1] = bt->state_vals[nxt][i];
+        inputs[0] = bt->enc_x_val;
+        outputs[0] = bt->enc_out_val;
+        for (size_t i = 0; i < m->num_states; i++) {
+            inputs[i + 1] = bt->state_vals[cur][i];
+            outputs[i + 1] = bt->state_vals[nxt][i];
+        }
+
+        OrtStatus* st = api->Run(
+            sess, NULL,
+            m->enc_in_names, inputs, m->num_states + 1,
+            m->enc_out_names, m->num_states + 1, outputs
+        );
+        if (check_status(api, st, bt->last_error, sizeof(bt->last_error)) != 0) return -3;
     }
-
-    OrtStatus* st = api->Run(
-        sess, NULL,
-        m->enc_in_names, inputs, m->num_states + 1,
-        m->enc_out_names, m->num_states + 1, outputs
-    );
-    if (check_status(api, st, bt->last_error, sizeof(bt->last_error)) != 0) return -3;
 
     bt->active_bank = nxt;
     memcpy(enc_out, bt->enc_out_buf, expected_out * sizeof(float));
@@ -1590,7 +1869,7 @@ static void* parallel_encode_worker(void* arg) {
         m->enc_pool[wid] = create_extra_enc_session(m);
     }
     OrtSession* sess = (wid >= 0 && wid < 64 && m->enc_pool[wid]) ? m->enc_pool[wid] : m->enc_sess;
-    uint64_t sh = kiri_ort_stream_create(ctx->model_h);
+    uint64_t sh = kiri_ort_stream_create_with_sess(ctx->model_h, sess);
     if (!sh) {
         __atomic_store_n(&ctx->error_code, -10, __ATOMIC_RELAXED);
         return NULL;
@@ -1821,7 +2100,7 @@ static void* parallel_batched_encode_worker(void* arg) {
         m->enc_pool[wid] = create_extra_enc_session_ex(m, wa->force_cpu);
     }
     OrtSession* sess = (wid >= 0 && wid < 64 && m->enc_pool[wid]) ? m->enc_pool[wid] : m->enc_sess;
-    uint64_t bh = kiri_ort_batch_create_ex(ctx->model_h, B, wa->force_cpu);
+    uint64_t bh = kiri_ort_batch_create_with_sess(ctx->model_h, B, wa->force_cpu, sess);
     if (!bh) {
         __atomic_store_n(&ctx->error_code, -10, __ATOMIC_RELAXED);
         return NULL;
@@ -2014,13 +2293,14 @@ int32_t kiri_ort_parallel_encode_batched(
 
     if ((size_t)w > n_streams) w = (int32_t)n_streams;
     if (w > m->enc_pool_size) m->enc_pool_size = w;
+    int32_t use_force_cpu = (m->provider_id == 2 || m->provider_id == 4) ? 0 : 1;
 
     ParallelBatchedWorkerArg wargs[64];
     if (w <= 1) {
         wargs[0].ctx = &ctx;
         wargs[0].worker_id = 0;
         wargs[0].batch_size = batch_size;
-        wargs[0].force_cpu = 1;
+        wargs[0].force_cpu = use_force_cpu;
         wargs[0].mps_h = 0;
         parallel_batched_encode_worker(&wargs[0]);
         return ctx.error_code;
@@ -2032,7 +2312,7 @@ int32_t kiri_ort_parallel_encode_batched(
         wargs[i].ctx = &ctx;
         wargs[i].worker_id = i;
         wargs[i].batch_size = batch_size;
-        wargs[i].force_cpu = 1;
+        wargs[i].force_cpu = use_force_cpu;
         wargs[i].mps_h = 0;
         if (pthread_create(&threads[i], NULL, parallel_batched_encode_worker, &wargs[i]) == 0) {
             spawned++;
