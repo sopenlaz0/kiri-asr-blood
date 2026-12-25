@@ -20,6 +20,7 @@
 #include <pthread.h>
 #include <unistd.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 
 #define KIRI_MAX_STATE_TENSORS 128
 #define KIRI_MAX_BEAM 16
@@ -583,6 +584,65 @@ static char* dup_ort_str(OrtAllocator* alloc, char* s) {
     return out;
 }
 
+static OrtStatus* append_cuda_ep_v2(const OrtApi* api, OrtSessionOptions* so, int full_opts) {
+    OrtCUDAProviderOptionsV2* cuda_opts = NULL;
+    OrtStatus* st = api->CreateCUDAProviderOptions(&cuda_opts);
+    if (st) return st;
+    if (full_opts) {
+        const char* keys[4] = {
+            "device_id",
+            "arena_extend_strategy",
+            "cudnn_conv_algo_search",
+            "do_copy_in_default_stream"
+        };
+        const char* vals[4] = {
+            "0",
+            "kSameAsRequested",
+            "HEURISTIC",
+            "1"
+        };
+        st = api->UpdateCUDAProviderOptions(cuda_opts, keys, vals, 4);
+    } else {
+        const char* keys[1] = {"device_id"};
+        const char* vals[1] = {"0"};
+        st = api->UpdateCUDAProviderOptions(cuda_opts, keys, vals, 1);
+    }
+    if (!st) {
+        st = api->SessionOptionsAppendExecutionProvider_CUDA_V2(so, cuda_opts);
+    }
+    api->ReleaseCUDAProviderOptions(cuda_opts);
+    return st;
+}
+
+static OrtStatus* append_tensorrt_ep_v2(const OrtApi* api, OrtSessionOptions* so) {
+    mkdir("/tmp/kiri_trt_cache", 0755);
+    OrtTensorRTProviderOptionsV2* trt_opts = NULL;
+    OrtStatus* st = api->CreateTensorRTProviderOptions(&trt_opts);
+    if (st) return st;
+    const char* trt_keys[4] = {
+        "device_id",
+        "trt_fp16_enable",
+        "trt_engine_cache_enable",
+        "trt_engine_cache_path"
+    };
+    const char* trt_vals[4] = {
+        "0",
+        "1",
+        "1",
+        "/tmp/kiri_trt_cache"
+    };
+    st = api->UpdateTensorRTProviderOptions(trt_opts, trt_keys, trt_vals, 4);
+    if (!st) {
+        st = api->SessionOptionsAppendExecutionProvider_TensorRT_V2(so, trt_opts);
+    }
+    api->ReleaseTensorRTProviderOptions(trt_opts);
+    if (!st) {
+        OrtStatus* cst = append_cuda_ep_v2(api, so, 0);
+        if (cst) api->ReleaseStatus(cst);
+    }
+    return st;
+}
+
 uint64_t kiri_ort_model_load(
     uint64_t env_h,
     const char* enc_path,
@@ -652,19 +712,7 @@ uint64_t kiri_ort_model_load(
     } else if (provider_id == 2) {
         ep_label = "CUDA";
         if (api->CloneSessionOptions(so, &enc_so) == NULL) {
-            const char* keys[4] = {
-                "device_id",
-                "arena_extend_strategy",
-                "cudnn_conv_algo_search",
-                "do_copy_in_default_stream"
-            };
-            const char* vals[4] = {
-                "0",
-                "kSameAsRequested",
-                "HEURISTIC",
-                "1"
-            };
-            OrtStatus* cst = api->SessionOptionsAppendExecutionProvider(enc_so, "CUDA", keys, vals, 4);
+            OrtStatus* cst = append_cuda_ep_v2(api, enc_so, 1);
             if (cst) {
                 fprintf(stderr, "kiri-asr: CUDA EP init warning: %s (falling back to CPU)\n", api->GetErrorMessage(cst));
                 api->ReleaseStatus(cst);
@@ -675,29 +723,12 @@ uint64_t kiri_ort_model_load(
     } else if (provider_id == 4) {
         ep_label = "TensorRT";
         if (api->CloneSessionOptions(so, &enc_so) == NULL) {
-            const char* trt_keys[4] = {
-                "device_id",
-                "trt_fp16_enable",
-                "trt_engine_cache_enable",
-                "trt_engine_cache_path"
-            };
-            const char* trt_vals[4] = {
-                "0",
-                "1",
-                "1",
-                "/tmp/kiri_trt_cache"
-            };
-            OrtStatus* tst = api->SessionOptionsAppendExecutionProvider(enc_so, "TensorRT", trt_keys, trt_vals, 4);
+            OrtStatus* tst = append_tensorrt_ep_v2(api, enc_so);
             if (tst) {
                 fprintf(stderr, "kiri-asr: TensorRT EP init warning: %s (falling back to CPU)\n", api->GetErrorMessage(tst));
                 api->ReleaseStatus(tst);
                 api->ReleaseSessionOptions(enc_so);
                 enc_so = NULL;
-            } else {
-                const char* ckeys[1] = {"device_id"};
-                const char* cvals[1] = {"0"};
-                OrtStatus* cst = api->SessionOptionsAppendExecutionProvider(enc_so, "CUDA", ckeys, cvals, 1);
-                if (cst) api->ReleaseStatus(cst);
             }
         }
     }
@@ -1493,8 +1524,44 @@ static OrtSession* create_extra_session(KiriOrtModel* m, const char* path, int32
     return sess;
 }
 
+static OrtSession* create_extra_enc_session_ex(KiriOrtModel* m, int force_cpu) {
+    if (!m || !m->enc_path) return NULL;
+    if (force_cpu || (m->provider_id != 2 && m->provider_id != 4)) {
+        return create_extra_session(m, m->enc_path, m->saved_threads);
+    }
+    const OrtApi* api = m->env->api;
+    OrtSessionOptions* so = NULL;
+    if (api->CreateSessionOptions(&so) != NULL) return NULL;
+    api->SetIntraOpNumThreads(so, m->saved_threads > 0 ? m->saved_threads : 1);
+    api->SetInterOpNumThreads(so, 1);
+    GraphOptimizationLevel opt_lvl = ORT_ENABLE_ALL;
+    if (m->saved_opt == 0) opt_lvl = ORT_DISABLE_ALL;
+    else if (m->saved_opt == 1) opt_lvl = ORT_ENABLE_BASIC;
+    else if (m->saved_opt == 2) opt_lvl = ORT_ENABLE_EXTENDED;
+    api->SetSessionGraphOptimizationLevel(so, opt_lvl);
+    api->SetSessionLogSeverityLevel(so, 3);
+    if (m->saved_spin) {
+        OrtStatus* sp_st = api->AddSessionConfigEntry(so, "session.intra_op.allow_spinning", "0");
+        if (sp_st) api->ReleaseStatus(sp_st);
+    }
+    OrtStatus* ep_st = (m->provider_id == 2)
+        ? append_cuda_ep_v2(api, so, 1)
+        : append_tensorrt_ep_v2(api, so);
+    if (ep_st) {
+        api->ReleaseStatus(ep_st);
+    }
+    OrtSession* sess = NULL;
+    OrtStatus* st = api->CreateSession(m->env->env, m->enc_path, so, &sess);
+    api->ReleaseSessionOptions(so);
+    if (st != NULL) {
+        api->ReleaseStatus(st);
+        return create_extra_session(m, m->enc_path, m->saved_threads);
+    }
+    return sess;
+}
+
 static OrtSession* create_extra_enc_session(KiriOrtModel* m) {
-    return create_extra_session(m, m->enc_path, m->saved_threads);
+    return create_extra_enc_session_ex(m, 0);
 }
 
 typedef struct {
@@ -1751,7 +1818,7 @@ static void* parallel_batched_encode_worker(void* arg) {
     int32_t B = wa->batch_size;
     KiriOrtModel* m = (KiriOrtModel*)(uintptr_t)ctx->model_h;
     if (wid > 0 && wid < 64 && m->enc_pool[wid] == NULL) {
-        m->enc_pool[wid] = create_extra_enc_session(m);
+        m->enc_pool[wid] = create_extra_enc_session_ex(m, wa->force_cpu);
     }
     OrtSession* sess = (wid >= 0 && wid < 64 && m->enc_pool[wid]) ? m->enc_pool[wid] : m->enc_sess;
     uint64_t bh = kiri_ort_batch_create_ex(ctx->model_h, B, wa->force_cpu);
