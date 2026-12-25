@@ -49,9 +49,13 @@ typedef struct {
     OrtSession* enc_pool[64];
     int32_t enc_pool_size;
     char* enc_path;
+    char* model_dir;
+    int32_t provider_id;     // 0=cpu, 1=coreml, 2=cuda, 3=metal, 4=tensorrt
     int32_t saved_threads;
     int32_t saved_spin;
     int32_t saved_opt;
+    uint64_t mps_cache[KIRI_MAX_BATCH + 1];
+    pthread_mutex_t mps_mu;
 
     int32_t chunk_frames;    // T (e.g. 45)
     int32_t chunk_shift;     // decode_chunk_len (e.g. 32)
@@ -78,6 +82,8 @@ typedef struct {
 
 typedef struct {
     KiriOrtModel* model;
+    uint64_t mps_handle;
+    int mps_needs_reset;
     void* state_bufs[2][KIRI_MAX_STATE_TENSORS];
     OrtValue* state_vals[2][KIRI_MAX_STATE_TENSORS];
     int active_bank;
@@ -105,6 +111,7 @@ typedef struct {
 typedef struct {
     KiriOrtModel* model;
     int32_t batch_size;
+    uint64_t mps_handle;
     void* state_bufs[2][KIRI_MAX_STATE_TENSORS];
     OrtValue* state_vals[2][KIRI_MAX_STATE_TENSORS];
     int active_bank;
@@ -170,6 +177,95 @@ static int load_ort_lib(void) {
         }
     }
     return -1;
+}
+
+// Optional native Apple Metal MPSGraph FP16 encoder library (libkiri_mps.dylib)
+typedef int32_t (*MpsIsAvailableFn)(void);
+typedef uint64_t (*MpsLoadFn)(const char*);
+typedef void (*MpsDestroyFn)(uint64_t);
+typedef int32_t (*MpsBatchSizeFn)(uint64_t);
+typedef void (*MpsResetAllFn)(uint64_t);
+typedef void (*MpsResetSlotFn)(uint64_t, int32_t);
+typedef int32_t (*MpsEncodeChunkFn)(uint64_t, const float*, float*);
+
+static void* g_mps_dl = NULL;
+static int g_mps_load_attempted = 0;
+static MpsIsAvailableFn g_mps_is_available = NULL;
+static MpsLoadFn g_mps_load = NULL;
+static MpsDestroyFn g_mps_destroy = NULL;
+static MpsBatchSizeFn g_mps_batch_size = NULL;
+static MpsResetAllFn g_mps_reset_all = NULL;
+static MpsResetSlotFn g_mps_reset_slot = NULL;
+static MpsEncodeChunkFn g_mps_encode_chunk = NULL;
+
+static int load_mps_lib(void) {
+#if defined(__APPLE__)
+    if (g_mps_encode_chunk) return 0;
+    if (g_mps_load_attempted) return -1;
+    g_mps_load_attempted = 1;
+    const char* env_path = getenv("KIRI_MPS_LIB");
+    const char* candidates[6];
+    int nc = 0;
+    if (env_path && env_path[0]) candidates[nc++] = env_path;
+    candidates[nc++] = "./libkiri_mps.dylib";
+    candidates[nc++] = "libkiri_mps.dylib";
+    candidates[nc++] = "../libkiri_mps.dylib";
+    for (int i = 0; i < nc; i++) {
+        g_mps_dl = dlopen(candidates[i], RTLD_NOW | RTLD_LOCAL);
+        if (g_mps_dl) {
+            g_mps_is_available = (MpsIsAvailableFn)dlsym(g_mps_dl, "kiri_mps_is_available");
+            g_mps_load = (MpsLoadFn)dlsym(g_mps_dl, "kiri_mps_load");
+            g_mps_destroy = (MpsDestroyFn)dlsym(g_mps_dl, "kiri_mps_destroy");
+            g_mps_batch_size = (MpsBatchSizeFn)dlsym(g_mps_dl, "kiri_mps_batch_size");
+            g_mps_reset_all = (MpsResetAllFn)dlsym(g_mps_dl, "kiri_mps_reset_all");
+            g_mps_reset_slot = (MpsResetSlotFn)dlsym(g_mps_dl, "kiri_mps_reset_slot");
+            g_mps_encode_chunk = (MpsEncodeChunkFn)dlsym(g_mps_dl, "kiri_mps_encode_chunk");
+            if (g_mps_is_available && g_mps_load && g_mps_destroy && g_mps_reset_all && g_mps_reset_slot && g_mps_encode_chunk) {
+                return 0;
+            }
+            dlclose(g_mps_dl);
+            g_mps_dl = NULL;
+            g_mps_encode_chunk = NULL;
+        }
+    }
+#endif
+    return -1;
+}
+
+static uint64_t get_or_load_mps(KiriOrtModel* m, int32_t batch_size) {
+    if (!m || m->provider_id != 3 || batch_size < 1 || batch_size > KIRI_MAX_BATCH) return 0;
+    if (load_mps_lib() != 0) return 0;
+    if (!g_mps_is_available()) return 0;
+    pthread_mutex_lock(&m->mps_mu);
+    uint64_t h = m->mps_cache[batch_size];
+    if (!h && m->model_dir) {
+        char path[1024];
+        snprintf(path, sizeof(path), "%s/encoder.n%d.mpsg", m->model_dir, batch_size);
+        if (access(path, R_OK) == 0) {
+            h = g_mps_load(path);
+            if (h) {
+                m->mps_cache[batch_size] = h;
+            }
+        } else {
+            fprintf(stderr, "kiri-asr: Metal graph not found at %s (falling back to CPU)\n", path);
+        }
+    }
+    pthread_mutex_unlock(&m->mps_mu);
+    return h;
+}
+
+static char* extract_dirname(const char* path) {
+    if (!path) return strdup(".");
+    const char* slash = strrchr(path, '/');
+    if (!slash) return strdup(".");
+    size_t len = (size_t)(slash - path);
+    if (len == 0) return strdup("/");
+    char* out = (char*)malloc(len + 1);
+    if (out) {
+        memcpy(out, path, len);
+        out[len] = '\0';
+    }
+    return out;
 }
 
 uint64_t kiri_ort_env_create(void) {
@@ -251,9 +347,15 @@ uint64_t kiri_ort_model_load(
         OrtStatus* sp_st = api->AddSessionConfigEntry(so, "session.intra_op.allow_spinning", "0");
         if (sp_st) api->ReleaseStatus(sp_st);
     }
+    m->provider_id = provider_id;
+    m->model_dir = extract_dirname(enc_path);
+    pthread_mutex_init(&m->mps_mu, NULL);
+
     OrtSessionOptions* enc_so = NULL;
+    const char* ep_label = "CPU";
     if (provider_id == 1) {
 #if defined(__APPLE__)
+        ep_label = "CoreML";
         if (api->CloneSessionOptions(so, &enc_so) == NULL) {
             const char* keys[4] = {
                 "ModelFormat",
@@ -276,6 +378,57 @@ uint64_t kiri_ort_model_load(
             }
         }
 #endif
+    } else if (provider_id == 2) {
+        ep_label = "CUDA";
+        if (api->CloneSessionOptions(so, &enc_so) == NULL) {
+            const char* keys[4] = {
+                "device_id",
+                "arena_extend_strategy",
+                "cudnn_conv_algo_search",
+                "do_copy_in_default_stream"
+            };
+            const char* vals[4] = {
+                "0",
+                "kSameAsRequested",
+                "HEURISTIC",
+                "1"
+            };
+            OrtStatus* cst = api->SessionOptionsAppendExecutionProvider(enc_so, "CUDA", keys, vals, 4);
+            if (cst) {
+                fprintf(stderr, "kiri-asr: CUDA EP init warning: %s (falling back to CPU)\n", api->GetErrorMessage(cst));
+                api->ReleaseStatus(cst);
+                api->ReleaseSessionOptions(enc_so);
+                enc_so = NULL;
+            }
+        }
+    } else if (provider_id == 4) {
+        ep_label = "TensorRT";
+        if (api->CloneSessionOptions(so, &enc_so) == NULL) {
+            const char* trt_keys[4] = {
+                "device_id",
+                "trt_fp16_enable",
+                "trt_engine_cache_enable",
+                "trt_engine_cache_path"
+            };
+            const char* trt_vals[4] = {
+                "0",
+                "1",
+                "1",
+                "/tmp/kiri_trt_cache"
+            };
+            OrtStatus* tst = api->SessionOptionsAppendExecutionProvider(enc_so, "TensorRT", trt_keys, trt_vals, 4);
+            if (tst) {
+                fprintf(stderr, "kiri-asr: TensorRT EP init warning: %s (falling back to CPU)\n", api->GetErrorMessage(tst));
+                api->ReleaseStatus(tst);
+                api->ReleaseSessionOptions(enc_so);
+                enc_so = NULL;
+            } else {
+                const char* ckeys[1] = {"device_id"};
+                const char* cvals[1] = {"0"};
+                OrtStatus* cst = api->SessionOptionsAppendExecutionProvider(enc_so, "CUDA", ckeys, cvals, 1);
+                if (cst) api->ReleaseStatus(cst);
+            }
+        }
     }
 
     if (enc_so != NULL) {
@@ -283,7 +436,7 @@ uint64_t kiri_ort_model_load(
         api->ReleaseSessionOptions(enc_so);
         enc_so = NULL;
         if (est != NULL) {
-            fprintf(stderr, "kiri-asr: CoreML encoder session failed: %s (falling back to CPU)\n", api->GetErrorMessage(est));
+            fprintf(stderr, "kiri-asr: %s encoder session failed: %s (falling back to CPU)\n", ep_label, api->GetErrorMessage(est));
             api->ReleaseStatus(est);
             if (check_status(api, api->CreateSession(env->env, enc_path, so, &m->enc_sess), m->last_error, sizeof(m->last_error)) != 0) goto fail;
         }
@@ -467,6 +620,14 @@ void kiri_ort_model_destroy(uint64_t model_h) {
     if (!model_h) return;
     KiriOrtModel* m = (KiriOrtModel*)(uintptr_t)model_h;
     const OrtApi* api = m->env->api;
+    for (int32_t i = 1; i <= KIRI_MAX_BATCH; i++) {
+        if (m->mps_cache[i] && g_mps_destroy) {
+            g_mps_destroy(m->mps_cache[i]);
+            m->mps_cache[i] = 0;
+        }
+    }
+    pthread_mutex_destroy(&m->mps_mu);
+    free(m->model_dir);
     for (int32_t i = 1; i < m->enc_pool_size; i++) {
         if (m->enc_pool[i]) api->ReleaseSession(m->enc_pool[i]);
     }
@@ -604,6 +765,13 @@ void kiri_ort_stream_reset(uint64_t stream_h) {
     if (!stream_h) return;
     KiriOrtStream* s = (KiriOrtStream*)(uintptr_t)stream_h;
     KiriOrtModel* m = s->model;
+    s->mps_needs_reset = 1;
+    if (s->mps_handle && g_mps_reset_all) {
+        pthread_mutex_lock(&m->mps_mu);
+        g_mps_reset_all(s->mps_handle);
+        pthread_mutex_unlock(&m->mps_mu);
+        s->mps_needs_reset = 0;
+    }
     s->active_bank = 0;
     for (size_t i = 0; i < m->num_states; i++) {
         memset(s->state_bufs[0][i], 0, m->states[i].byte_size);
@@ -652,6 +820,23 @@ static int32_t stream_encode_chunk_with_sess(
     size_t expected_in = (size_t)m->chunk_frames * 80;
     size_t expected_out = (size_t)m->enc_out_frames * (size_t)m->joiner_dim;
     if (feats_len < expected_in || enc_out_len < expected_out) return -2;
+
+    if (m->provider_id == 3) {
+        if (!s->mps_handle) {
+            s->mps_handle = get_or_load_mps(m, 1);
+            s->mps_needs_reset = 1;
+        }
+        if (s->mps_handle && g_mps_encode_chunk) {
+            pthread_mutex_lock(&m->mps_mu);
+            if (s->mps_needs_reset && g_mps_reset_all) {
+                g_mps_reset_all(s->mps_handle);
+                s->mps_needs_reset = 0;
+            }
+            int32_t rc = g_mps_encode_chunk(s->mps_handle, feats, enc_out);
+            pthread_mutex_unlock(&m->mps_mu);
+            return rc >= 0 ? m->enc_out_frames : -3;
+        }
+    }
 
     memcpy(s->enc_x_buf, feats, expected_in * sizeof(float));
 
@@ -704,6 +889,15 @@ uint64_t kiri_ort_batch_create(uint64_t model_h, int32_t batch_size) {
     bt->model = m;
     bt->batch_size = batch_size;
     bt->active_bank = 0;
+    if (m->provider_id == 3) {
+        bt->mps_handle = get_or_load_mps(m, batch_size);
+        if (bt->mps_handle && g_mps_reset_all) {
+            pthread_mutex_lock(&m->mps_mu);
+            g_mps_reset_all(bt->mps_handle);
+            pthread_mutex_unlock(&m->mps_mu);
+            return (uint64_t)(uintptr_t)bt;
+        }
+    }
 
     for (int b = 0; b < 2; b++) {
         for (size_t i = 0; i < m->num_states; i++) {
@@ -763,6 +957,12 @@ void kiri_ort_batch_reset_slot(uint64_t batch_h, int32_t slot_idx) {
     KiriOrtBatch* bt = (KiriOrtBatch*)(uintptr_t)batch_h;
     if (slot_idx < 0 || slot_idx >= bt->batch_size) return;
     KiriOrtModel* m = bt->model;
+    if (bt->mps_handle && g_mps_reset_slot) {
+        pthread_mutex_lock(&m->mps_mu);
+        g_mps_reset_slot(bt->mps_handle, slot_idx);
+        pthread_mutex_unlock(&m->mps_mu);
+        return;
+    }
     int cur = bt->active_bank;
     size_t N = (size_t)bt->batch_size;
     size_t slot = (size_t)slot_idx;
@@ -816,6 +1016,13 @@ static int32_t batch_encode_chunk_with_sess(
     size_t expected_in = N * (size_t)m->chunk_frames * 80;
     size_t expected_out = N * (size_t)m->enc_out_frames * (size_t)m->joiner_dim;
     if (feats_len < expected_in || enc_out_len < expected_out) return -2;
+
+    if (bt->mps_handle && g_mps_encode_chunk) {
+        pthread_mutex_lock(&m->mps_mu);
+        int32_t rc = g_mps_encode_chunk(bt->mps_handle, feats, enc_out);
+        pthread_mutex_unlock(&m->mps_mu);
+        return rc >= 0 ? m->enc_out_frames : -3;
+    }
 
     memcpy(bt->enc_x_buf, feats, expected_in * sizeof(float));
 

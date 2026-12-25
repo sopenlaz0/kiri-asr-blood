@@ -47,9 +47,9 @@ fn parse_workers_arg(val: str) -> i32 needs { Ort } fails { std.Malformed, std.O
 
 fn print_usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("Usage:")
-    std.sys.Stdio.eprintln("  kiri-asr transcribe <file.wav...> [--json] [--model DIR] [--precision fp32|int8] [--threads N] [--workers N|auto] [--batch N] [--no-opt] [--decoding-method greedy_search|modified_beam_search] [--blank-penalty F] [--provider cpu|coreml|cuda] [--segments] [--profile]")
+    std.sys.Stdio.eprintln("  kiri-asr transcribe <file.wav...> [--json] [--model DIR] [--precision fp32|int8] [--threads N] [--workers N|auto] [--batch N] [--no-opt] [--decoding-method greedy_search|modified_beam_search] [--blank-penalty F] [--provider cpu|metal|coreml|cuda|tensorrt] [--segments] [--profile]")
     std.sys.Stdio.eprintln("  kiri-asr stream --stdin [--sample-rate 16000] [--model DIR] [--precision fp32|int8] [--threads N] [--no-opt]")
-    std.sys.Stdio.eprintln("  kiri-asr benchmark <fixtures_dir> [--model DIR] [--precision fp32|int8] [--threads N] [--workers N|auto] [--batch N] [--no-opt] [--trials 3] [--json]")
+    std.sys.Stdio.eprintln("  kiri-asr benchmark <fixtures_dir> [--model DIR] [--precision fp32|int8] [--threads N] [--workers N|auto] [--batch N] [--provider cpu|metal|coreml|cuda|tensorrt] [--no-opt] [--trials 3] [--json]")
 }
 
 fn cmd_transcribe(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, Ort } fails { std.sys.IoError, std.Malformed, std.Overflow } {
@@ -585,7 +585,9 @@ fn cmd_benchmark(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.E
             let joined = std.text.join(item_jsons, ",")
             std.sys.Stdio.write_out("{\"load_ms\":${fmt_f64_2(load_ms)},\"batch_size\":$batch_size,\"total_audio_s\":${fmt_f64_2(total_audio_s)},\"total_wall_s\":${fmt_f64_4(avg_wall_s)},\"overall_rtf\":${fmt_f64_4(overall_rtf)},\"audio_s_per_wall_s\":${fmt_f64_2(x_rt)},\"cpu_utilization_pct\":${fmt_f64_2(cpu_pct)},\"peak_rss_mb\":${fmt_f64_2(rss_kb.to_f64() / 1024.0)},\"items\":[$joined]}\n")?
         } else {
-            std.sys.Stdio.write_out("BATCH(N=$batch_size): load=${fmt_f64_2(load_ms)}ms audio=${fmt_f64_2(total_audio_s)}s wall=${fmt_f64_4(avg_wall_s)}s rtf=${fmt_f64_4(overall_rtf)} (${fmt_f64_2(x_rt)}x RT) cpu=${fmt_f64_2(cpu_pct)}% rss=${fmt_f64_2(rss_kb.to_f64() / 1024.0)}MB\n")?
+            let nf = last_res.len().to_f64()
+            let p0 = last_res[0].profile
+            std.sys.Stdio.write_out("BATCH(N=$batch_size): load=${fmt_f64_2(load_ms)}ms audio=${fmt_f64_2(total_audio_s)}s wall=${fmt_f64_4(avg_wall_s)}s rtf=${fmt_f64_4(overall_rtf)} (${fmt_f64_2(x_rt)}x RT) cpu=${fmt_f64_2(cpu_pct)}% rss=${fmt_f64_2(rss_kb.to_f64() / 1024.0)}MB [fbank=${fmt_f64_2(p0.fbank_ms * nf)}ms enc=${fmt_f64_2(p0.encoder_ms * nf)}ms dec=${fmt_f64_2(p0.decoder_ms * nf)}ms join=${fmt_f64_2(p0.joiner_ms * nf)}ms]\n")?
         }
         return 0
     }

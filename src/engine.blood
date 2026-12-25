@@ -24,7 +24,7 @@ pub struct RecognizerConfig {
     pub decoding_method: str    // "greedy_search" or "modified_beam_search"
     pub blank_penalty: f32      // default 0.0
     pub max_active_paths: u64   // default 4
-    pub provider: str           // "cpu", "coreml", "cuda"
+    pub provider: str           // "cpu", "metal", "coreml", "cuda", "tensorrt"
     pub endpointing: bool       // default false
     pub endpoint_silence: f64   // default 1.2
     pub disable_spinning: bool  // default true (prevents ORT intra-op spin contention)
@@ -144,6 +144,7 @@ pub struct Recognizer {
     pub rule1: f64
     pub rule2: f64
     pub rule3: f64
+    pub provider: str
     priv dec_cache: Map<u64, Vec<f32>>
 }
 
@@ -207,7 +208,7 @@ pub fn Recognizer.new(cfg: RecognizerConfig) -> Recognizer needs { std.sys.Fs, O
         fail .InitFailed("failed to initialize ONNX Runtime environment")
     }
 
-    let provider_id: i32 = if cfg.provider == "coreml" { 1 } else if cfg.provider == "cuda" { 2 } else { 0 }
+    let provider_id: i32 = if cfg.provider == "coreml" { 1 } else if cfg.provider == "cuda" { 2 } else if cfg.provider == "metal" { 3 } else if cfg.provider == "tensorrt" { 4 } else { 0 }
     let spin_flag: i32 = if cfg.disable_spinning { 1 } else { 0 }
 
     let model_h = provide { std.mem.Arena } {
@@ -247,6 +248,7 @@ pub fn Recognizer.new(cfg: RecognizerConfig) -> Recognizer needs { std.sys.Fs, O
         rule1: r1
         rule2: cfg.endpoint_silence
         rule3: 20.0
+        provider: cfg.provider.clone()
         dec_cache: Map.new<u64, Vec<f32>>()
     }
 }
@@ -723,7 +725,7 @@ pub fn Recognizer.transcribe_batch_audio(mut me: Recognizer, items: [WavAudio], 
     if n_items == 0 {
         return move results
     }
-    let n_slots: u64 = if batch_size < 1 { 1 } else if batch_size > n_items { n_items } else if batch_size > 64 { 64 } else { batch_size }
+    let n_slots: u64 = if batch_size < 1 { 1 } else if batch_size > 64 { 64 } else if me.provider != "metal" && batch_size > n_items { n_items } else { batch_size }
     let t_all0 = std.perf.now_ns()
 
     // 1. Pre-extract fbank features (with resampling + tail padding) for all items
