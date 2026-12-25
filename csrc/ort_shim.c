@@ -119,6 +119,8 @@ typedef struct {
     void* gpu_out_ptr;
     size_t x_bytes;
     size_t out_bytes;
+    int fixed_bank;
+    size_t state_bytes[KIRI_MAX_STATE_TENSORS];
     void* gpu_ptrs[2][KIRI_MAX_STATE_TENSORS];
 } KiriCudaIoState;
 
@@ -1187,9 +1189,14 @@ static int cuda_io_init(
             }
             if (g_cuda_memset(dev_ptr, 0, total_bytes) != 0) goto fail;
             cio->gpu_ptrs[b][i] = dev_ptr;
+            cio->state_bytes[i] = total_bytes;
         }
     }
     if (g_cuda_device_sync) g_cuda_device_sync();
+    {
+        const char* cg_env = getenv("KIRI_TRT_CUDA_GRAPH");
+        cio->fixed_bank = (m->provider_id == 4 && cg_env && cg_env[0] == '1') ? 1 : 0;
+    }
 
     for (int b = 0; b < 2; b++) {
         int cur = b;
@@ -1433,12 +1440,23 @@ static int32_t stream_encode_chunk_with_sess(
     int nxt = cur ^ 1;
     if (s->cuda_io.active && sess == s->cuda_io.sess) {
         if (g_cuda_memcpy(s->cuda_io.gpu_x_ptr, feats, expected_in * sizeof(float), 1) != 0) return -3;
-        OrtIoBinding* io = s->cuda_io.bindings[cur];
+        int bind_idx = s->cuda_io.fixed_bank ? 0 : cur;
+        OrtIoBinding* io = s->cuda_io.bindings[bind_idx];
         OrtStatus* st = api->RunWithBinding(sess, NULL, io);
         if (check_status(api, st, s->last_error, sizeof(s->last_error)) != 0) return -3;
         st = api->SynchronizeBoundOutputs(io);
         if (check_status(api, st, s->last_error, sizeof(s->last_error)) != 0) return -3;
         if (g_cuda_memcpy(enc_out, s->cuda_io.gpu_out_ptr, expected_out * sizeof(float), 2) != 0) return -3;
+        if (s->cuda_io.fixed_bank) {
+            for (size_t i = 0; i < m->num_states; i++) {
+                if (g_cuda_memcpy(s->cuda_io.gpu_ptrs[0][i], s->cuda_io.gpu_ptrs[1][i], s->cuda_io.state_bytes[i], 3) != 0) return -3;
+            }
+            if (g_cuda_device_sync) g_cuda_device_sync();
+            s->active_bank = 0;
+        } else {
+            s->active_bank = nxt;
+        }
+        return m->enc_out_frames;
     } else {
         memcpy(s->enc_x_buf, feats, expected_in * sizeof(float));
         const OrtValue* inputs[KIRI_MAX_STATE_TENSORS + 1];
@@ -1673,13 +1691,22 @@ static int32_t batch_encode_chunk_with_sess(
     int nxt = cur ^ 1;
     if (bt->cuda_io.active && sess == bt->cuda_io.sess) {
         if (g_cuda_memcpy(bt->cuda_io.gpu_x_ptr, feats, expected_in * sizeof(float), 1) != 0) return -3;
-        OrtIoBinding* io = bt->cuda_io.bindings[cur];
+        int bind_idx = bt->cuda_io.fixed_bank ? 0 : cur;
+        OrtIoBinding* io = bt->cuda_io.bindings[bind_idx];
         OrtStatus* st = api->RunWithBinding(sess, NULL, io);
         if (check_status(api, st, bt->last_error, sizeof(bt->last_error)) != 0) return -3;
         st = api->SynchronizeBoundOutputs(io);
         if (check_status(api, st, bt->last_error, sizeof(bt->last_error)) != 0) return -3;
         if (g_cuda_memcpy(enc_out, bt->cuda_io.gpu_out_ptr, expected_out * sizeof(float), 2) != 0) return -3;
-        bt->active_bank = nxt;
+        if (bt->cuda_io.fixed_bank) {
+            for (size_t i = 0; i < m->num_states; i++) {
+                if (g_cuda_memcpy(bt->cuda_io.gpu_ptrs[0][i], bt->cuda_io.gpu_ptrs[1][i], bt->cuda_io.state_bytes[i], 3) != 0) return -3;
+            }
+            if (g_cuda_device_sync) g_cuda_device_sync();
+            bt->active_bank = 0;
+        } else {
+            bt->active_bank = nxt;
+        }
         return m->enc_out_frames;
     } else {
         memcpy(bt->enc_x_buf, feats, expected_in * sizeof(float));
