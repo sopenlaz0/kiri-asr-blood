@@ -23,8 +23,22 @@
 
 #define KIRI_MAX_STATE_TENSORS 128
 #define KIRI_MAX_BEAM 16
-#define KIRI_MAX_BATCH 64
+#define KIRI_MAX_BATCH 128
 #define KIRI_MAX_MPS_STREAMS 8
+#define KIRI_MPS_RING 8
+#define KIRI_SPEC_M 8
+
+typedef struct {
+    int32_t vocab_size;
+    int32_t joiner_dim;
+    int32_t context_size;
+    float* dec_emb;      // [vocab_size, joiner_dim]
+    float* dec_conv_w;   // [joiner_dim, 4, 2] (group=128)
+    float* dec_proj_w;   // [joiner_dim, joiner_dim]
+    float* dec_proj_b;   // [joiner_dim]
+    float* join_w;       // [vocab_size, joiner_dim]
+    float* join_b;       // [vocab_size]
+} KiriNativeRnnt;
 
 typedef struct {
     char* name;
@@ -86,6 +100,7 @@ typedef struct {
     char* join_enc_name;
     char* join_dec_name;
     char* join_out_name;
+    KiriNativeRnnt* native_rnnt;
 
     char last_error[512];
 } KiriOrtModel;
@@ -198,6 +213,7 @@ typedef int32_t (*MpsBatchSizeFn)(uint64_t);
 typedef void (*MpsResetAllFn)(uint64_t);
 typedef void (*MpsResetSlotFn)(uint64_t, int32_t);
 typedef int32_t (*MpsEncodeChunkFn)(uint64_t, const float*, float*);
+typedef int32_t (*MpsEncodeChunksKFn)(uint64_t, int32_t, const float*, float*);
 
 static void* g_mps_dl = NULL;
 static int g_mps_load_attempted = 0;
@@ -209,6 +225,7 @@ static MpsBatchSizeFn g_mps_batch_size = NULL;
 static MpsResetAllFn g_mps_reset_all = NULL;
 static MpsResetSlotFn g_mps_reset_slot = NULL;
 static MpsEncodeChunkFn g_mps_encode_chunk = NULL;
+static MpsEncodeChunksKFn g_mps_encode_chunks_k = NULL;
 
 static int load_mps_lib(void) {
 #if defined(__APPLE__)
@@ -233,16 +250,234 @@ static int load_mps_lib(void) {
             g_mps_reset_all = (MpsResetAllFn)dlsym(g_mps_dl, "kiri_mps_reset_all");
             g_mps_reset_slot = (MpsResetSlotFn)dlsym(g_mps_dl, "kiri_mps_reset_slot");
             g_mps_encode_chunk = (MpsEncodeChunkFn)dlsym(g_mps_dl, "kiri_mps_encode_chunk");
+            g_mps_encode_chunks_k = (MpsEncodeChunksKFn)dlsym(g_mps_dl, "kiri_mps_encode_chunks_k");
             if (g_mps_is_available && g_mps_load && g_mps_destroy && g_mps_reset_all && g_mps_reset_slot && g_mps_encode_chunk) {
                 return 0;
             }
             dlclose(g_mps_dl);
             g_mps_dl = NULL;
             g_mps_encode_chunk = NULL;
+            g_mps_encode_chunks_k = NULL;
         }
     }
 #endif
     return -1;
+}
+
+// Optional Apple Accelerate (AMX cblas_sgemm/cblas_sgemv + vForce vvtanhf/vvlogf)
+typedef void (*CblasSgemmFn)(int, int, int, int, int, int, float, const float*, int, const float*, int, float, float*, int);
+typedef void (*CblasSgemvFn)(int, int, int, int, float, const float*, int, const float*, int, float, float*, int);
+typedef void (*VvUnaryFn)(float*, const float*, const int*);
+
+static pthread_once_t g_accel_once = PTHREAD_ONCE_INIT;
+static CblasSgemmFn g_cblas_sgemm = NULL;
+static CblasSgemvFn g_cblas_sgemv = NULL;
+static VvUnaryFn g_vvtanhf = NULL;
+static VvUnaryFn g_vvlogf = NULL;
+
+static void init_accel_lib_once(void) {
+#if defined(__APPLE__)
+    void* dl = dlopen("/System/Library/Frameworks/Accelerate.framework/Accelerate", RTLD_NOW | RTLD_LOCAL);
+    if (dl) {
+        g_cblas_sgemm = (CblasSgemmFn)dlsym(dl, "cblas_sgemm");
+        g_cblas_sgemv = (CblasSgemvFn)dlsym(dl, "cblas_sgemv");
+        g_vvtanhf = (VvUnaryFn)dlsym(dl, "vvtanhf");
+        g_vvlogf = (VvUnaryFn)dlsym(dl, "vvlogf");
+    }
+#endif
+}
+
+static void load_accel_lib(void) {
+    pthread_once(&g_accel_once, init_accel_lib_once);
+}
+
+// Minimal ONNX protobuf reader for FP32 decoder.onnx and joiner.onnx weights
+static int pb_read_varint(const uint8_t* p, const uint8_t* end, uint64_t* out, const uint8_t** next) {
+    uint64_t val = 0;
+    int shift = 0;
+    while (p < end && shift < 64) {
+        uint8_t b = *p++;
+        val |= (uint64_t)(b & 0x7Fu) << shift;
+        if ((b & 0x80u) == 0) {
+            *out = val;
+            *next = p;
+            return 0;
+        }
+        shift += 7;
+    }
+    return -1;
+}
+
+static int pb_skip_field(const uint8_t* p, const uint8_t* end, uint32_t wire, const uint8_t** next) {
+    uint64_t v = 0;
+    if (wire == 0) return pb_read_varint(p, end, &v, next);
+    if (wire == 1) { if ((size_t)(end - p) < 8) return -1; *next = p + 8; return 0; }
+    if (wire == 2) {
+        if (pb_read_varint(p, end, &v, &p) != 0 || v > (uint64_t)(end - p)) return -1;
+        *next = p + v;
+        return 0;
+    }
+    if (wire == 5) { if ((size_t)(end - p) < 4) return -1; *next = p + 4; return 0; }
+    return -1;
+}
+
+static int onnx_parse_tensor_f32(
+    const uint8_t* tp, const uint8_t* tend,
+    const char* target_name, size_t expected_elems,
+    float** out_ptr
+) {
+    const uint8_t* p = tp;
+    int64_t dtype = 0;
+    const char* name_p = NULL;
+    size_t name_len = 0;
+    const uint8_t* raw_p = NULL;
+    size_t raw_len = 0;
+    const uint8_t* fdata_p = NULL;
+    size_t fdata_len = 0;
+    while (p < tend) {
+        uint64_t tag = 0;
+        if (pb_read_varint(p, tend, &tag, &p) != 0) return -1;
+        uint32_t field = (uint32_t)(tag >> 3);
+        uint32_t wire = (uint32_t)(tag & 7u);
+        if (field == 2 && wire == 0) {
+            uint64_t dv = 0;
+            if (pb_read_varint(p, tend, &dv, &p) != 0) return -1;
+            dtype = (int64_t)dv;
+        } else if (field == 8 && wire == 2) {
+            uint64_t slen = 0;
+            if (pb_read_varint(p, tend, &slen, &p) != 0 || slen > (uint64_t)(tend - p)) return -1;
+            name_p = (const char*)p;
+            name_len = (size_t)slen;
+            p += slen;
+        } else if (field == 9 && wire == 2) {
+            uint64_t rlen = 0;
+            if (pb_read_varint(p, tend, &rlen, &p) != 0 || rlen > (uint64_t)(tend - p)) return -1;
+            raw_p = p;
+            raw_len = (size_t)rlen;
+            p += rlen;
+        } else if (field == 4 && wire == 2) {
+            uint64_t flen = 0;
+            if (pb_read_varint(p, tend, &flen, &p) != 0 || flen > (uint64_t)(tend - p)) return -1;
+            fdata_p = p;
+            fdata_len = (size_t)flen;
+            p += flen;
+        } else {
+            if (pb_skip_field(p, tend, wire, &p) != 0) return -1;
+        }
+    }
+    if (dtype != 1 || !name_p || name_len != strlen(target_name) || memcmp(name_p, target_name, name_len) != 0) {
+        return 0;
+    }
+    size_t exp_bytes = expected_elems * sizeof(float);
+    const uint8_t* src = NULL;
+    if (raw_p && raw_len == exp_bytes) src = raw_p;
+    else if (fdata_p && fdata_len == exp_bytes) src = fdata_p;
+    else return -1;
+    float* dst = (float*)malloc(exp_bytes);
+    if (!dst) return -1;
+    memcpy(dst, src, exp_bytes);
+    *out_ptr = dst;
+    return 1;
+}
+
+static uint8_t* read_entire_file(const char* path, size_t* out_len) {
+    FILE* f = fopen(path, "rb");
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    long sz = ftell(f);
+    if (sz <= 0 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return NULL; }
+    uint8_t* buf = (uint8_t*)malloc((size_t)sz);
+    if (!buf) { fclose(f); return NULL; }
+    if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) { free(buf); fclose(f); return NULL; }
+    fclose(f);
+    *out_len = (size_t)sz;
+    return buf;
+}
+
+static int onnx_extract_f32_from_buf(
+    const uint8_t* buf, size_t len,
+    const char* target_name, size_t expected_elems,
+    float** out_ptr
+) {
+    const uint8_t* p = buf;
+    const uint8_t* end = buf + len;
+    while (p < end) {
+        uint64_t tag = 0;
+        if (pb_read_varint(p, end, &tag, &p) != 0) return -1;
+        uint32_t field = (uint32_t)(tag >> 3);
+        uint32_t wire = (uint32_t)(tag & 7u);
+        if (field == 7 && wire == 2) { // ModelProto.graph
+            uint64_t glen = 0;
+            if (pb_read_varint(p, end, &glen, &p) != 0 || glen > (uint64_t)(end - p)) return -1;
+            const uint8_t* gp = p;
+            const uint8_t* gend = p + glen;
+            while (gp < gend) {
+                uint64_t gtag = 0;
+                if (pb_read_varint(gp, gend, &gtag, &gp) != 0) return -1;
+                uint32_t gfield = (uint32_t)(gtag >> 3);
+                uint32_t gwire = (uint32_t)(gtag & 7u);
+                if (gfield == 5 && gwire == 2) { // GraphProto.initializer
+                    uint64_t tlen = 0;
+                    if (pb_read_varint(gp, gend, &tlen, &gp) != 0 || tlen > (uint64_t)(gend - gp)) return -1;
+                    int found = onnx_parse_tensor_f32(gp, gp + tlen, target_name, expected_elems, out_ptr);
+                    if (found != 0) return found;
+                    gp += tlen;
+                } else {
+                    if (pb_skip_field(gp, gend, gwire, &gp) != 0) return -1;
+                }
+            }
+            p = gend;
+        } else {
+            if (pb_skip_field(p, end, wire, &p) != 0) return -1;
+        }
+    }
+    return 0;
+}
+
+static void free_native_rnnt(KiriNativeRnnt* nr) {
+    if (!nr) return;
+    free(nr->dec_emb);
+    free(nr->dec_conv_w);
+    free(nr->dec_proj_w);
+    free(nr->dec_proj_b);
+    free(nr->join_w);
+    free(nr->join_b);
+    free(nr);
+}
+
+static KiriNativeRnnt* load_native_rnnt(const char* model_dir, int32_t vocab_size, int32_t joiner_dim, int32_t context_size) {
+    if (!model_dir || context_size != 2 || joiner_dim != 512 || vocab_size <= 0) return NULL;
+    char dec_p[1024], join_p[1024];
+    snprintf(dec_p, sizeof(dec_p), "%s/decoder.onnx", model_dir);
+    snprintf(join_p, sizeof(join_p), "%s/joiner.onnx", model_dir);
+    size_t dec_len = 0, join_len = 0;
+    uint8_t* dec_buf = read_entire_file(dec_p, &dec_len);
+    uint8_t* join_buf = read_entire_file(join_p, &join_len);
+    if (!dec_buf || !join_buf) {
+        free(dec_buf); free(join_buf);
+        return NULL;
+    }
+    KiriNativeRnnt* nr = (KiriNativeRnnt*)calloc(1, sizeof(KiriNativeRnnt));
+    if (!nr) { free(dec_buf); free(join_buf); return NULL; }
+    nr->vocab_size = vocab_size;
+    nr->joiner_dim = joiner_dim;
+    nr->context_size = context_size;
+    size_t V = (size_t)vocab_size;
+    size_t D = (size_t)joiner_dim;
+    int ok = 1;
+    if (onnx_extract_f32_from_buf(dec_buf, dec_len, "decoder.embedding.weight", V * D, &nr->dec_emb) != 1) ok = 0;
+    if (ok && onnx_extract_f32_from_buf(dec_buf, dec_len, "decoder.conv.weight", D * 4 * 2, &nr->dec_conv_w) != 1) ok = 0;
+    if (ok && onnx_extract_f32_from_buf(dec_buf, dec_len, "decoder_proj.weight", D * D, &nr->dec_proj_w) != 1) ok = 0;
+    if (ok && onnx_extract_f32_from_buf(dec_buf, dec_len, "decoder_proj.bias", D, &nr->dec_proj_b) != 1) ok = 0;
+    if (ok && onnx_extract_f32_from_buf(join_buf, join_len, "output_linear.weight", V * D, &nr->join_w) != 1) ok = 0;
+    if (ok && onnx_extract_f32_from_buf(join_buf, join_len, "output_linear.bias", V, &nr->join_b) != 1) ok = 0;
+    free(dec_buf);
+    free(join_buf);
+    if (!ok) {
+        free_native_rnnt(nr);
+        return NULL;
+    }
+    return nr;
 }
 
 static uint64_t get_or_load_mps(KiriOrtModel* m, int32_t batch_size) {
@@ -635,6 +870,8 @@ uint64_t kiri_ort_model_load(
         api->ReleaseTypeInfo(oti);
     }
 
+    load_accel_lib();
+    m->native_rnnt = load_native_rnnt(m->model_dir, m->vocab_size, m->joiner_dim, m->context_size);
     api->ReleaseSessionOptions(so);
     return (uint64_t)(uintptr_t)m;
 
@@ -643,6 +880,7 @@ fail:
     if (m->enc_sess) api->ReleaseSession(m->enc_sess);
     if (m->dec_sess) api->ReleaseSession(m->dec_sess);
     if (m->join_sess) api->ReleaseSession(m->join_sess);
+    free_native_rnnt(m->native_rnnt);
     free(m->enc_x_name);
     free(m->enc_out_name);
     free(m->dec_in_name);
@@ -662,6 +900,7 @@ void kiri_ort_model_destroy(uint64_t model_h) {
     if (!model_h) return;
     KiriOrtModel* m = (KiriOrtModel*)(uintptr_t)model_h;
     const OrtApi* api = m->env->api;
+    free_native_rnnt(m->native_rnnt);
     for (int32_t i = 1; i < KIRI_MAX_MPS_STREAMS; i++) {
         if (m->mps_streams[i] && g_mps_destroy) {
             g_mps_destroy(m->mps_streams[i]);
@@ -1405,8 +1644,9 @@ static void* mps_batched_encode_worker(void* arg) {
     size_t cs = (size_t)m->chunk_shift;
     size_t chunk_in_elems = cf * 80;
     size_t chunk_out_elems = (size_t)m->enc_out_frames * (size_t)m->joiner_dim;
-    float* bx = (float*)calloc((size_t)B * chunk_in_elems, sizeof(float));
-    float* bo = (float*)calloc((size_t)B * chunk_out_elems, sizeof(float));
+    size_t ring = g_mps_encode_chunks_k ? (size_t)KIRI_MPS_RING : 1;
+    float* bx = (float*)calloc(ring * (size_t)B * chunk_in_elems, sizeof(float));
+    float* bo = (float*)calloc(ring * (size_t)B * chunk_out_elems, sizeof(float));
     if (!bx || !bo) {
         free(bx); free(bo);
         __atomic_store_n(&ctx->error_code, -11, __ATOMIC_RELAXED);
@@ -1434,28 +1674,51 @@ static void* mps_batched_encode_worker(void* arg) {
     }
 
     while (active > 0 && __atomic_load_n(&ctx->error_code, __ATOMIC_RELAXED) == 0) {
-        for (int32_t s = 0; s < B; s++) {
-            float* dst = bx + (size_t)s * chunk_in_elems;
-            if (slot_stream[s] >= 0) {
+        size_t min_rem = ring;
+        if (ring > 1) {
+            for (int32_t s = 0; s < B; s++) {
+                if (slot_stream[s] < 0) continue;
                 size_t idx = (size_t)slot_stream[s];
-                const float* src = ctx->all_feats + ctx->feat_offsets[idx] + slot_head[s] * 80;
-                memcpy(dst, src, chunk_in_elems * sizeof(float));
-            } else {
-                memset(dst, 0, chunk_in_elems * sizeof(float));
+                size_t nf = (size_t)ctx->n_frames[idx];
+                size_t rem = (nf >= slot_head[s] + cf) ? (1 + (nf - slot_head[s] - cf) / cs) : 0;
+                if (rem < min_rem) min_rem = rem;
+            }
+            if (min_rem < 1) min_rem = 1;
+        }
+        int32_t K = (int32_t)min_rem;
+
+        for (int32_t r = 0; r < K; r++) {
+            float* bx_r = bx + (size_t)r * (size_t)B * chunk_in_elems;
+            for (int32_t s = 0; s < B; s++) {
+                float* dst = bx_r + (size_t)s * chunk_in_elems;
+                if (slot_stream[s] >= 0) {
+                    size_t idx = (size_t)slot_stream[s];
+                    const float* src = ctx->all_feats + ctx->feat_offsets[idx] + (slot_head[s] + (size_t)r * cs) * 80;
+                    memcpy(dst, src, chunk_in_elems * sizeof(float));
+                } else {
+                    memset(dst, 0, chunk_in_elems * sizeof(float));
+                }
             }
         }
-        int32_t rc = g_mps_encode_chunk(mps_h, bx, bo);
+
+        int32_t rc = (K > 1 && g_mps_encode_chunks_k)
+            ? g_mps_encode_chunks_k(mps_h, K, bx, bo)
+            : g_mps_encode_chunk(mps_h, bx, bo);
         if (rc < 0) {
             __atomic_store_n(&ctx->error_code, rc, __ATOMIC_RELAXED);
             break;
         }
+
         for (int32_t s = 0; s < B; s++) {
             if (slot_stream[s] < 0) continue;
             size_t idx = (size_t)slot_stream[s];
-            float* obase = ctx->all_enc_out + ctx->out_offsets[idx] + slot_chunk[s] * chunk_out_elems;
-            memcpy(obase, bo + (size_t)s * chunk_out_elems, chunk_out_elems * sizeof(float));
-            slot_head[s] += cs;
-            slot_chunk[s]++;
+            for (int32_t r = 0; r < K; r++) {
+                float* obase = ctx->all_enc_out + ctx->out_offsets[idx] + (slot_chunk[s] + (size_t)r) * chunk_out_elems;
+                const float* src = bo + ((size_t)r * (size_t)B + (size_t)s) * chunk_out_elems;
+                memcpy(obase, src, chunk_out_elems * sizeof(float));
+            }
+            slot_head[s] += (size_t)K * cs;
+            slot_chunk[s] += (size_t)K;
             if (slot_head[s] + cf > (size_t)ctx->n_frames[idx]) {
                 slot_stream[s] = -1;
                 slot_head[s] = 0;
@@ -1865,7 +2128,13 @@ static void* parallel_fbank_worker(void* arg) {
                     energy += power[b] * ctx->mel_w[wi];
                     b++;
                 }
-                out_row[m] = logf(energy < log_eps ? log_eps : energy);
+                out_row[m] = energy < log_eps ? log_eps : energy;
+            }
+            if (g_vvlogf) {
+                int n80 = 80;
+                g_vvlogf(out_row, out_row, &n80);
+            } else {
+                for (int m = 0; m < 80; m++) out_row[m] = logf(out_row[m]);
             }
         }
     }
@@ -1896,6 +2165,7 @@ int32_t kiri_ort_parallel_fbank(
     if (sample_lens_len < n_streams || n_frames_len < n_streams || feat_offsets_len < n_streams) return -2;
     if (window_len < 400 || bit_rev_len < 256 || tw_re_len < 128 || tw_im_len < 128 ||
         unp_re_len < 129 || unp_im_len < 129 || mel_start_len < 80 || mel_off_len < 81) return -3;
+    load_accel_lib();
 
     int32_t w = num_workers > 0 ? num_workers : kiri_ort_num_cpus();
     if (w > 64) w = 64;
@@ -1959,9 +2229,156 @@ typedef struct {
     int32_t worker_id;
 } ParallelGreedyArg;
 
+static void native_decoder_eval(const KiriNativeRnnt* nr, int64_t y0, int64_t y1, float* out_dec) {
+    const float* e0 = (y0 >= 0 && y0 < nr->vocab_size) ? (nr->dec_emb + (size_t)y0 * 512) : NULL;
+    const float* e1 = (y1 >= 0 && y1 < nr->vocab_size) ? (nr->dec_emb + (size_t)y1 * 512) : NULL;
+    float conv_out[512];
+    const float* cw = nr->dec_conv_w;
+    for (int co = 0; co < 512; co++) {
+        int ci_base = (co >> 2) << 2;
+        const float* w = cw + (size_t)co * 8;
+        float acc = 0.0f;
+        if (e0) {
+            acc += e0[ci_base + 0] * w[0] + e0[ci_base + 1] * w[2]
+                 + e0[ci_base + 2] * w[4] + e0[ci_base + 3] * w[6];
+        }
+        if (e1) {
+            acc += e1[ci_base + 0] * w[1] + e1[ci_base + 1] * w[3]
+                 + e1[ci_base + 2] * w[5] + e1[ci_base + 3] * w[7];
+        }
+        conv_out[co] = acc > 0.0f ? acc : 0.0f;
+    }
+    memcpy(out_dec, nr->dec_proj_b, 512 * sizeof(float));
+    if (g_cblas_sgemv) {
+        g_cblas_sgemv(101, 111, 512, 512, 1.0f, nr->dec_proj_w, 512, conv_out, 1, 1.0f, out_dec, 1);
+    } else {
+        for (int o = 0; o < 512; o++) {
+            const float* row = nr->dec_proj_w + (size_t)o * 512;
+            float s = out_dec[o];
+            for (int k = 0; k < 512; k++) s += row[k] * conv_out[k];
+            out_dec[o] = s;
+        }
+    }
+}
+
+static void* parallel_greedy_worker_native(void* arg) {
+    ParallelGreedyArg* wa = (ParallelGreedyArg*)arg;
+    ParallelGreedyCtx* ctx = wa->ctx;
+    const KiriNativeRnnt* nr = ctx->m->native_rnnt;
+    const size_t D = (size_t)nr->joiner_dim;
+    const size_t V = (size_t)nr->vocab_size;
+
+    uint64_t* cache_keys = (uint64_t*)malloc(KIRI_DEC_CACHE_SIZE * sizeof(uint64_t));
+    float* cache_vecs = (float*)malloc(KIRI_DEC_CACHE_SIZE * D * sizeof(float));
+    float* spec_in = (float*)malloc((size_t)KIRI_SPEC_M * D * sizeof(float));
+    float* logits = (float*)malloc((size_t)KIRI_SPEC_M * V * sizeof(float));
+    float dec_vec[512];
+    if (!cache_keys || !cache_vecs || !spec_in || !logits) {
+        free(cache_keys); free(cache_vecs); free(spec_in); free(logits);
+        __atomic_store_n(&ctx->error_code, -11, __ATOMIC_RELAXED);
+        return NULL;
+    }
+    memset(cache_keys, 0xFF, KIRI_DEC_CACHE_SIZE * sizeof(uint64_t));
+
+    while (1) {
+        size_t s = __atomic_fetch_add(&ctx->next_stream, 1, __ATOMIC_RELAXED);
+        if (s >= ctx->n_streams) break;
+        if (__atomic_load_n(&ctx->error_code, __ATOMIC_RELAXED) != 0) break;
+
+        uint64_t nf = ctx->n_out_frames[s];
+        int64_t* dst_toks = ctx->out_tokens + s * ctx->max_toks_per_stream;
+        uint64_t tok_len = 0;
+        if (nf == 0) {
+            ctx->out_tok_lens[s] = 0;
+            continue;
+        }
+
+        int64_t y0 = -1, y1 = 0;
+        uint64_t cur_key = ((uint64_t)(y0 + 1) << 16) | (uint64_t)(y1 + 1);
+        size_t slot = (size_t)(cur_key & KIRI_DEC_CACHE_MASK);
+        if (cache_keys[slot] == cur_key) {
+            memcpy(dec_vec, cache_vecs + slot * D, D * sizeof(float));
+        } else {
+            native_decoder_eval(nr, y0, y1, dec_vec);
+            cache_keys[slot] = cur_key;
+            memcpy(cache_vecs + slot * D, dec_vec, D * sizeof(float));
+        }
+
+        const float* enc_base = ctx->all_enc_out + ctx->out_offsets[s];
+        uint64_t fi = 0;
+        while (fi < nf) {
+            int M = (int)(nf - fi < (uint64_t)KIRI_SPEC_M ? (nf - fi) : (uint64_t)KIRI_SPEC_M);
+            for (int r = 0; r < M; r++) {
+                const float* ef = enc_base + (fi + (uint64_t)r) * D;
+                float* dst = spec_in + (size_t)r * D;
+                for (size_t j = 0; j < D; j++) dst[j] = ef[j] + dec_vec[j];
+            }
+            int md = M * (int)D;
+            if (g_vvtanhf) {
+                g_vvtanhf(spec_in, spec_in, &md);
+            } else {
+                for (int i = 0; i < md; i++) spec_in[i] = tanhf(spec_in[i]);
+            }
+            for (int r = 0; r < M; r++) {
+                memcpy(logits + (size_t)r * V, nr->join_b, V * sizeof(float));
+            }
+            if (g_cblas_sgemm) {
+                g_cblas_sgemm(101, 111, 112, M, (int)V, (int)D, 1.0f, spec_in, (int)D, nr->join_w, (int)D, 1.0f, logits, (int)V);
+            } else {
+                for (int r = 0; r < M; r++) {
+                    const float* a = spec_in + (size_t)r * D;
+                    float* c = logits + (size_t)r * V;
+                    for (size_t y = 0; y < V; y++) {
+                        const float* b = nr->join_w + y * D;
+                        float acc = c[y];
+                        for (size_t j = 0; j < D; j++) acc += a[j] * b[j];
+                        c[y] = acc;
+                    }
+                }
+            }
+
+            for (int r = 0; r < M; r++) {
+                float* row = logits + (size_t)r * V;
+                if (ctx->blank_penalty != 0.0f) row[0] -= ctx->blank_penalty;
+                int64_t best_y = 0;
+                float best_v = row[0];
+                for (size_t y = 1; y < V; y++) {
+                    if (row[y] > best_v) {
+                        best_v = row[y];
+                        best_y = (int64_t)y;
+                    }
+                }
+                fi++;
+                if (best_y != 0) {
+                    if (tok_len < ctx->max_toks_per_stream) dst_toks[tok_len++] = best_y;
+                    y0 = y1;
+                    y1 = best_y;
+                    cur_key = ((uint64_t)(y0 + 1) << 16) | (uint64_t)(y1 + 1);
+                    slot = (size_t)(cur_key & KIRI_DEC_CACHE_MASK);
+                    if (cache_keys[slot] == cur_key) {
+                        memcpy(dec_vec, cache_vecs + slot * D, D * sizeof(float));
+                    } else {
+                        native_decoder_eval(nr, y0, y1, dec_vec);
+                        cache_keys[slot] = cur_key;
+                        memcpy(cache_vecs + slot * D, dec_vec, D * sizeof(float));
+                    }
+                    break; // Re-speculate remaining frames with updated decoder vector
+                }
+            }
+        }
+        ctx->out_tok_lens[s] = tok_len;
+    }
+
+    free(cache_keys); free(cache_vecs); free(spec_in); free(logits);
+    return NULL;
+}
+
 static void* parallel_greedy_worker(void* arg) {
     ParallelGreedyArg* wa = (ParallelGreedyArg*)arg;
     ParallelGreedyCtx* ctx = wa->ctx;
+    if (ctx->m->native_rnnt) {
+        return parallel_greedy_worker_native(arg);
+    }
     int32_t wid = wa->worker_id;
     KiriOrtModel* m = ctx->m;
     const OrtApi* api = m->env->api;
@@ -2027,7 +2444,6 @@ static void* parallel_greedy_worker(void* arg) {
         for (size_t i = 0; i + 1 < cs; i++) dec_y[i] = -1;
         dec_y[cs - 1] = 0;
 
-        // Initial decoder vector
         uint64_t cur_key = (cs == 2) ? (((uint64_t)(dec_y[0] + 1) << 16) | (uint64_t)(dec_y[1] + 1)) : UINT64_MAX;
         size_t slot = (size_t)(cur_key & KIRI_DEC_CACHE_MASK);
         if (cur_key != UINT64_MAX && cache_keys[slot] == cur_key) {
@@ -2117,8 +2533,10 @@ int32_t kiri_ort_parallel_greedy_decode(
     int32_t w = num_workers > 0 ? num_workers : kiri_ort_num_cpus();
     if (w > 64) w = 64;
     if ((size_t)w > n_streams) w = (int32_t)n_streams;
-    if (w > m->dec_pool_size) m->dec_pool_size = w;
-    if (w > m->join_pool_size) m->join_pool_size = w;
+    if (!m->native_rnnt) {
+        if (w > m->dec_pool_size) m->dec_pool_size = w;
+        if (w > m->join_pool_size) m->join_pool_size = w;
+    }
 
     ParallelGreedyCtx ctx;
     ctx.m = m;

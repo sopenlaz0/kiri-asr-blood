@@ -5,6 +5,7 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 #import <MetalPerformanceShadersGraph/MetalPerformanceShadersGraph.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -12,6 +13,7 @@
 #include <stdio.h>
 
 #define MPSG_MAX_IO 128
+#define KIRI_MPS_RING 8
 
 enum {
     DT_F16 = 0,
@@ -74,12 +76,12 @@ typedef struct {
     IoSpec in_specs[MPSG_MAX_IO];
     IoSpec out_specs[MPSG_MAX_IO];
 
-    // Ping-pong MTLBuffers in unified memory (bank 0 and bank 1) for inputs/outputs
-    // Index 0 = x (in) / encoder_out (out); Indices 1..74 = cached states
-    id<MTLBuffer> x_buf;
-    MPSGraphTensorData* x_td;
-    id<MTLBuffer> out_buf;
-    MPSGraphTensorData* out_td;
+    // Ring buffers (up to KIRI_MPS_RING=8 consecutive chunks in ONE MPSCommandBuffer)
+    // plus ping-pong MTLBuffers (bank 0 and bank 1) for the 74 cached states.
+    id<MTLBuffer> x_bufs[KIRI_MPS_RING];
+    MPSGraphTensorData* x_tds[KIRI_MPS_RING];
+    id<MTLBuffer> out_bufs[KIRI_MPS_RING];
+    MPSGraphTensorData* out_tds[KIRI_MPS_RING];
 
     id<MTLBuffer> state_bufs[2][MPSG_MAX_IO];
     MPSGraphTensorData* state_tds[2][MPSG_MAX_IO];
@@ -438,15 +440,19 @@ uint64_t kiri_mps_load(const char* mpsg_path) {
             return 0;
         }
 
-        // 7. Allocate shared unified-memory MTLBuffers for ping-pong zero-copy execution
-        h->x_buf = [dev newBufferWithLength:h->in_specs[0].byte_size options:MTLResourceStorageModeShared];
-        h->x_td = [[MPSGraphTensorData alloc] initWithMTLBuffer:h->x_buf
-                                                          shape:make_shape(h->in_specs[0].dims, h->in_specs[0].ndims)
-                                                       dataType:MPSDataTypeFloat32];
-        h->out_buf = [dev newBufferWithLength:h->out_specs[0].byte_size options:MTLResourceStorageModeShared];
-        h->out_td = [[MPSGraphTensorData alloc] initWithMTLBuffer:h->out_buf
-                                                            shape:make_shape(h->out_specs[0].dims, h->out_specs[0].ndims)
-                                                         dataType:MPSDataTypeFloat32];
+        // 7. Allocate shared unified-memory MTLBuffers (KIRI_MPS_RING I/O + ping-pong states)
+        NSArray<NSNumber*>* x_shp = make_shape(h->in_specs[0].dims, h->in_specs[0].ndims);
+        NSArray<NSNumber*>* out_shp = make_shape(h->out_specs[0].dims, h->out_specs[0].ndims);
+        for (int r = 0; r < KIRI_MPS_RING; r++) {
+            h->x_bufs[r] = [dev newBufferWithLength:h->in_specs[0].byte_size options:MTLResourceStorageModeShared];
+            h->x_tds[r] = [[MPSGraphTensorData alloc] initWithMTLBuffer:h->x_bufs[r]
+                                                                  shape:x_shp
+                                                               dataType:MPSDataTypeFloat32];
+            h->out_bufs[r] = [dev newBufferWithLength:h->out_specs[0].byte_size options:MTLResourceStorageModeShared];
+            h->out_tds[r] = [[MPSGraphTensorData alloc] initWithMTLBuffer:h->out_bufs[r]
+                                                                    shape:out_shp
+                                                                 dataType:MPSDataTypeFloat32];
+        }
         for (int b = 0; b < 2; b++) {
             for (uint32_t i = 1; i < num_inputs; i++) {
                 IoSpec* sp = &h->in_specs[i];
@@ -480,14 +486,18 @@ uint64_t kiri_mps_clone_stream(uint64_t base_handle) {
         memcpy(h->out_specs, src->out_specs, sizeof(h->out_specs));
         h->active_bank = 0;
 
-        h->x_buf = [h->device newBufferWithLength:h->in_specs[0].byte_size options:MTLResourceStorageModeShared];
-        h->x_td = [[MPSGraphTensorData alloc] initWithMTLBuffer:h->x_buf
-                                                          shape:make_shape(h->in_specs[0].dims, h->in_specs[0].ndims)
-                                                       dataType:MPSDataTypeFloat32];
-        h->out_buf = [h->device newBufferWithLength:h->out_specs[0].byte_size options:MTLResourceStorageModeShared];
-        h->out_td = [[MPSGraphTensorData alloc] initWithMTLBuffer:h->out_buf
-                                                            shape:make_shape(h->out_specs[0].dims, h->out_specs[0].ndims)
-                                                         dataType:MPSDataTypeFloat32];
+        NSArray<NSNumber*>* x_shp = make_shape(h->in_specs[0].dims, h->in_specs[0].ndims);
+        NSArray<NSNumber*>* out_shp = make_shape(h->out_specs[0].dims, h->out_specs[0].ndims);
+        for (int r = 0; r < KIRI_MPS_RING; r++) {
+            h->x_bufs[r] = [h->device newBufferWithLength:h->in_specs[0].byte_size options:MTLResourceStorageModeShared];
+            h->x_tds[r] = [[MPSGraphTensorData alloc] initWithMTLBuffer:h->x_bufs[r]
+                                                                  shape:x_shp
+                                                               dataType:MPSDataTypeFloat32];
+            h->out_bufs[r] = [h->device newBufferWithLength:h->out_specs[0].byte_size options:MTLResourceStorageModeShared];
+            h->out_tds[r] = [[MPSGraphTensorData alloc] initWithMTLBuffer:h->out_bufs[r]
+                                                                    shape:out_shp
+                                                                 dataType:MPSDataTypeFloat32];
+        }
         for (int b = 0; b < 2; b++) {
             for (uint32_t i = 1; i < h->num_inputs; i++) {
                 IoSpec* sp = &h->in_specs[i];
@@ -556,40 +566,60 @@ void kiri_mps_reset_slot(uint64_t handle, int32_t slot_idx) {
     }
 }
 
-int32_t kiri_mps_encode_chunk(
+int32_t kiri_mps_encode_chunks_k(
     uint64_t handle,
+    int32_t k_chunks,
     const float* x_f32,
     float* out_f32
 ) {
-    if (!handle || !x_f32 || !out_f32) return -1;
+    if (!handle || !x_f32 || !out_f32 || k_chunks <= 0) return -1;
+    if (k_chunks > KIRI_MPS_RING) k_chunks = KIRI_MPS_RING;
     @autoreleasepool {
         KiriMpsHandle* h = (__bridge KiriMpsHandle*)(void*)(uintptr_t)handle;
         size_t exp_in = h->in_specs[0].num_elems;
         size_t exp_out = h->out_specs[0].num_elems;
 
-        memcpy(h->x_buf.contents, x_f32, exp_in * sizeof(float));
-
-        int cur = h->active_bank;
-        int nxt = cur ^ 1;
-        NSMutableArray<MPSGraphTensorData*>* inputs = [NSMutableArray arrayWithCapacity:h->num_inputs];
-        NSMutableArray<MPSGraphTensorData*>* outputs = [NSMutableArray arrayWithCapacity:h->num_outputs];
-
-        [inputs addObject:h->x_td];
-        [outputs addObject:h->out_td];
-        for (uint32_t i = 1; i < h->num_inputs; i++) {
-            [inputs addObject:h->state_tds[cur][i]];
-            [outputs addObject:h->state_tds[nxt][i]];
+        for (int32_t r = 0; r < k_chunks; r++) {
+            memcpy(h->x_bufs[r].contents, x_f32 + (size_t)r * exp_in, exp_in * sizeof(float));
         }
 
-        MPSGraphExecutableExecutionDescriptor* edesc = [[MPSGraphExecutableExecutionDescriptor alloc] init];
-        edesc.waitUntilCompleted = YES;
-        [h->executable runWithMTLCommandQueue:h->queue
-                                  inputsArray:inputs
-                                 resultsArray:outputs
-                          executionDescriptor:edesc];
+        MPSCommandBuffer* mcb = [MPSCommandBuffer commandBufferFromCommandQueue:h->queue];
+        if (!mcb) return -1;
 
-        h->active_bank = nxt;
-        memcpy(out_f32, h->out_buf.contents, exp_out * sizeof(float));
+        for (int32_t r = 0; r < k_chunks; r++) {
+            int cur = h->active_bank;
+            int nxt = cur ^ 1;
+            NSMutableArray<MPSGraphTensorData*>* inputs = [NSMutableArray arrayWithCapacity:h->num_inputs];
+            NSMutableArray<MPSGraphTensorData*>* outputs = [NSMutableArray arrayWithCapacity:h->num_outputs];
+
+            [inputs addObject:h->x_tds[r]];
+            [outputs addObject:h->out_tds[r]];
+            for (uint32_t i = 1; i < h->num_inputs; i++) {
+                [inputs addObject:h->state_tds[cur][i]];
+                [outputs addObject:h->state_tds[nxt][i]];
+            }
+
+            [h->executable encodeToCommandBuffer:mcb
+                                     inputsArray:inputs
+                                    resultsArray:outputs
+                             executionDescriptor:nil];
+            h->active_bank = nxt;
+        }
+
+        [mcb commit];
+        [mcb waitUntilCompleted];
+
+        for (int32_t r = 0; r < k_chunks; r++) {
+            memcpy(out_f32 + (size_t)r * exp_out, h->out_bufs[r].contents, exp_out * sizeof(float));
+        }
         return (int32_t)(h->out_specs[0].dims[1]); // enc_out_frames (8)
     }
+}
+
+int32_t kiri_mps_encode_chunk(
+    uint64_t handle,
+    const float* x_f32,
+    float* out_f32
+) {
+    return kiri_mps_encode_chunks_k(handle, 1, x_f32, out_f32);
 }

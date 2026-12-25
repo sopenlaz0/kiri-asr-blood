@@ -725,7 +725,7 @@ pub fn Recognizer.transcribe_batch_audio(mut me: Recognizer, items: [WavAudio], 
     if n_items == 0 {
         return move results
     }
-    let n_slots: u64 = if batch_size < 1 { 1 } else if batch_size > 64 { 64 } else if me.provider != "metal" && batch_size > n_items { n_items } else { batch_size }
+    let n_slots: u64 = if batch_size < 1 { 1 } else if batch_size > 128 { 128 } else if me.provider != "metal" && batch_size > n_items { n_items } else { batch_size }
     let t_all0 = std.perf.now_ns()
 
     // 1. Pre-extract fbank features (with resampling + tail padding) for all items
