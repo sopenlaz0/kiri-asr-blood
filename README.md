@@ -7,7 +7,7 @@ Native, offline Khmer & English streaming speech recognition engine written in *
 - **13/13 exact transcript parity** with reference Python FP32 (`5.63%` Khmer CER on FLEURS test subset) across CPU FP32, CUDA FP32, TensorRT FP16, and TensorRT FP16 + CUDA Graphs.
 - **Same-CPU gains vs upstream Python (`2-vCPU Xeon`)**: **6.49× faster cold start** (`120.5 ms` vs `782.0 ms`), **7.27× lower Peak RSS** (`84.2 MB` vs `612.2 MB`), **566.6× faster 48→16 kHz resampling**, and up to **62.9× RT** (`5.09×` faster than Python FP32).
 - **GPU throughput**:
-  - **Apple M1 Max (native Metal `MPSGraph` FP16)**: **681.5× RT** in a single process (`B=32`, overlapped GPU encode + AMX speculative decode).
+  - **Apple M1 Max (native Metal `MPSGraph` FP16)**: **988.8× RT** single-process end-to-end (`B=88`, `4.52 s` for `74.5 min` audio, **1,001–1,010× RT** encoder stage, `3.5 ms` visible fbank, **130/130 exact parity** vs CPU FP32; **983.4× RT** at `B=80` on `20×` and **985.9× RT** on `40×`).
   - **NVIDIA RTX 4070 (WSL2, TensorRT FP16 + GPU `IoBinding` + fixed-bank CUDA Graphs)**: **145.9× RT** single-stream (`B=1`), **2,529.1× RT** single-process (`B=128`), and **3,296.1× RT** peak (`P=4, B=128`, 100% peak GPU utilization — **267× faster** than single-core Python FP32 with **13/13 exact parity**).
 
 ## Quick Start
@@ -38,7 +38,8 @@ blood build main --opt 3 --lto thin -o kiri-asr
 *(Optional — Apple Silicon native Metal GPU)* Compile `libkiri_mps.dylib` and export `.mpsg` FP16 encoder graphs:
 ```bash
 clang -O3 -shared -fPIC -fobjc-arc -framework Foundation -framework Metal \
-  -framework MetalPerformanceShadersGraph csrc/mps_encoder.m -o libkiri_mps.dylib
+  -framework MetalPerformanceShaders -framework MetalPerformanceShadersGraph \
+  csrc/mps_encoder.m -o libkiri_mps.dylib
 python3 scripts/export_mpsg.py models/kiri-asr-small
 ```
 
@@ -99,7 +100,9 @@ Measured across expanded FLEURS corpora (`10×` = 130 files, `20×` = 260 files,
 |---|---|---:|---:|---:|---:|---:|---:|
 | **Apple M1 Max** CPU INT8 | 1 proc (`W=10, B=4`) | 1,489.4 s | 6.44 s | 0.0043 | 231.4× RT | 1.18 GB RSS | — |
 | **Apple M1 Max** CPU INT8 | 10 procs (`B=4`) | 1,489.4 s | 5.04 s | 0.0034 | 295.8× RT | ~1.93 GB RSS | — |
-| **Apple M1 Max** Metal FP16 | 1 proc (`B=32`, overlapped) | 1,489.4 s | 2.19 s | 0.0015 | **681.5× RT** | 666 MB RSS | 10/13 exact |
+| **Apple M1 Max** Metal FP16 | 1 proc (`W=2, B=32`, 3-stage) | 1,489.4 s | 1.94 s | 0.0013 | **767.3× RT** | 837 MB RSS | **13/13 exact** |
+| **Apple M1 Max** Metal FP16 | 1 proc (`W=1, B=80`, 3-stage) | 2,978.8 s | 3.03 s | 0.0010 | **983.4× RT** | 1.07 GB RSS | **130/130 exact** |
+| **Apple M1 Max** Metal FP16 | **1 proc (`W=1, B=88`, 3-stage)** | **4,468.2 s** | **4.52 s** | **0.0010** | **988.8× RT** | **1.36 GB RSS** | **13/13 exact** |
 | **Ryzen 7 7800X3D** CPU INT8 (WSL2) | 1 proc (`W=12, B=4`) | 1,732.8 s | 7.27 s | 0.0042 | 238.5× RT | 1.41 GB RSS | — |
 | **RTX 4070** TRT FP16 + CUDA Graph | 1 proc (`B=1`, single-stream) | 173.3 s | 1.19 s | 0.0069 | **145.9× RT** | — | 12/13 exact |
 | **RTX 4070** TRT FP16 + CUDA Graph | 1 proc (`B=64`, overlapped) | 3,465.6 s | 1.44 s | 0.0004 | **2,415.0× RT** | 1.91 GB / 1.76 GB VRAM | **13/13 exact** |
