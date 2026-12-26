@@ -60,6 +60,10 @@ pub extern service Ort {
     fn get_peak_rss_kb() -> u64 = "kiri_ort_get_peak_rss_kb"
     fn get_cpu_time_ns() -> u64 = "kiri_ort_get_cpu_time_ns"
     fn num_cpus() -> i32 = "kiri_ort_num_cpus"
+    fn copy_f32(mut dst: [f32], dst_off: u64, src: [f32]) = "kiri_ort_copy_f32"
+    fn model_alloc_samples(model_h: u64, total_samples: u64) -> i32 = "kiri_ort_model_alloc_samples"
+    fn model_copy_samples(model_h: u64, dst_off: u64, src: [f32], tail_zeros: u64) = "kiri_ort_model_copy_samples"
+    fn model_resample_into_samples(model_h: u64, dst_off: u64, src: [f32], rate_in: u64, rate_out: u64, tail_zeros: u64) -> u64 = "kiri_ort_model_resample_into_samples"
 
     fn parallel_encode_streams(
         model_h: u64,
@@ -129,4 +133,34 @@ pub extern service Ort {
         mut out_tok_lens: [u64],
         max_toks_per_stream: u64
     ) -> i32 = "kiri_ort_parallel_encode_decode_batched"
+
+    fn parallel_fbank_encode_decode_batched(
+        model_h: u64,
+        enc_workers: i32,
+        cpu_workers: i32,
+        batch_size: i32,
+        blank_penalty: f32,
+        all_samples: [f32],
+        sample_offsets: [u64],
+        sample_lens: [u64],
+        n_frames: [u64],
+        feat_offsets: [u64],
+        total_feat_elems: u64,
+        out_offsets: [u64],
+        n_out_frames: [u64],
+        total_out_elems: u64,
+        window: [f32],
+        bit_rev256: [u64],
+        tw256_re: [f32],
+        tw256_im: [f32],
+        unp_re: [f32],
+        unp_im: [f32],
+        mel_start: [u64],
+        mel_off: [u64],
+        mel_w: [f32],
+        mut out_tokens: [i64],
+        mut out_tok_lens: [u64],
+        max_toks_per_stream: u64,
+        mut out_timings_ns: [u64]
+    ) -> i32 = "kiri_ort_parallel_fbank_encode_decode_batched"
 }

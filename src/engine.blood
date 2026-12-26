@@ -777,30 +777,28 @@ pub fn Recognizer.transcribe_parallel_batched_audio(mut me: Recognizer, items: [
         order[j] = key
     }
 
-    // Pack 16kHz PCM + tail padding into a flat buffer for multi-core C fbank
-    let est_samples: u64 = 0
-    for idx in 0..n_items {
-        est_samples += items[idx].samples.len() + 12000
-    }
-    let all_samples = Vec.with_capacity<f32>(est_samples)
-
+    // Compute exact sample/feature/encoder offsets upfront; on batched greedy path,
+    // pack & resample directly into C model scratch buffers (zero Blood allocations).
+    let use_c_pipeline = me.decoding_method == "greedy_search" && batch_size > 1
+    let resampled_bufs = Vec.with_capacity<Vec<f32>>(if use_c_pipeline { 0 } else { n_items })
+    let total_samples: u64 = 0
     for oi in 0..n_items {
         let idx = order[oi]
         let sr = items[idx].sample_rate.to_u64()
         let dur_s = items[idx].samples.len().to_f64() / sr.to_f64()
         all_durs.push(dur_s)
         let tail_n = (tail_s * sr.to_f64()).to_u64()
-        let s_off = all_samples.len()
+        let s_off = total_samples
         sample_offsets.push(s_off)
-
+        let slen: u64 = 0
         if sr == SAMPLE_RATE {
-            let src = items[idx].samples.view_of()
-            for k in 0..src.len() {
-                all_samples.push(src[k])
+            slen = items[idx].samples.len() + tail_n
+            if !use_c_pipeline {
+                resampled_bufs.push(Vec.new<f32>())
             }
-            for _ in 0..tail_n {
-                all_samples.push(0.0)
-            }
+        } else if use_c_pipeline {
+            let n_in = items[idx].samples.len() + tail_n
+            slen = std.f64.floor((n_in.to_f64() * SAMPLE_RATE.to_f64()) / sr.to_f64()).to_u64()
         } else {
             let tr = std.perf.now_ns()
             let zeros = Vec.filled<f32>(tail_n, 0.0)
@@ -810,11 +808,10 @@ pub fn Recognizer.transcribe_parallel_batched_audio(mut me: Recognizer, items: [
             resamp.feed(zeros.view_of(), mut tmp)
             resamp.flush(mut tmp)
             ns_resamp_total += std.perf.now_ns() - tr
-            for k in 0..tmp.len() {
-                all_samples.push(tmp[k])
-            }
+            slen = tmp.len()
+            resampled_bufs.push(move tmp)
         }
-        let slen = all_samples.len() - s_off
+        total_samples += slen
         sample_lens.push(slen)
         let nf: u64 = if slen > 0 { (slen + SHIFT_LEN / 2) / SHIFT_LEN } else { 0 }
         all_nframes.push(nf)
@@ -831,65 +828,70 @@ pub fn Recognizer.transcribe_parallel_batched_audio(mut me: Recognizer, items: [
         total_out_elems += nc * chunk_out_elems
     }
 
-    let all_feats = Vec.filled<f32>(if total_feat_elems > 0 { total_feat_elems } else { 1 }, 0.0)
     let cpu_w = Ort.num_cpus()
-    let t_fb0 = std.perf.now_ns()
-    let fb_rc = Ort.parallel_fbank(
-        cpu_w,
-        all_samples.view_of(),
-        sample_offsets.view_of(),
-        sample_lens.view_of(),
-        all_nframes.view_of(),
-        feat_offsets.view_of(),
-        mut all_feats.items.slice_mut(0, all_feats.len()),
-        me.fbank_tables.window.view_of(),
-        me.fbank_tables.bit_rev256.view_of(),
-        me.fbank_tables.tw256_re.view_of(),
-        me.fbank_tables.tw256_im.view_of(),
-        me.fbank_tables.unp_re.view_of(),
-        me.fbank_tables.unp_im.view_of(),
-        me.fbank_tables.mel_start.view_of(),
-        me.fbank_tables.mel_off.view_of(),
-        me.fbank_tables.mel_w.view_of()
-    )
-    let ns_fbank_total = std.perf.now_ns() - t_fb0
-    if fb_rc < 0 {
-        fail .InferenceFailed("parallel fbank extraction failed")
-    }
-
-    let all_enc_out = Vec.filled<f32>(if total_out_elems > 0 { total_out_elems } else { 1 }, 0.0)
     let out_texts = Vec.with_capacity<str>(n_items)
     let orig_durs = Vec.filled<f64>(n_items, 0.0)
     for _ in 0..n_items {
         out_texts.push("")
     }
+    let ns_fbank_total: u64 = 0
     let ns_enc_total: u64 = 0
     let ns_dec_total: u64 = 0
     let ns_join_total: u64 = 0
 
-    if me.decoding_method == "greedy_search" && batch_size > 1 {
+    if use_c_pipeline {
+        let alloc_rc = Ort.model_alloc_samples(me.model_h, total_samples)
+        if alloc_rc < 0 {
+            fail .InferenceFailed("failed to allocate sample scratch buffer")
+        }
+        for oi in 0..n_items {
+            let idx = order[oi]
+            let s_off = sample_offsets[oi]
+            let sr = items[idx].sample_rate.to_u64()
+            let tail_n = (tail_s * sr.to_f64()).to_u64()
+            if sr == SAMPLE_RATE {
+                Ort.model_copy_samples(me.model_h, s_off, items[idx].samples.view_of(), tail_n)
+            } else {
+                let _ = Ort.model_resample_into_samples(me.model_h, s_off, items[idx].samples.view_of(), sr, SAMPLE_RATE, tail_n)
+            }
+        }
+        let empty_samples = Vec.new<f32>()
         let out_tokens = Vec.filled<i64>(n_items * max_out_frames, 0)
         let out_tok_lens = Vec.filled<u64>(n_items, 0)
-        let t_enc0 = std.perf.now_ns()
-        let edrc = Ort.parallel_encode_decode_batched(
+        let timings = Vec.filled<u64>(2, 0)
+        let edrc = Ort.parallel_fbank_encode_decode_batched(
             me.model_h,
             num_workers,
             cpu_w,
             batch_size,
             me.blank_penalty,
-            all_feats.view_of(),
-            feat_offsets.view_of(),
+            empty_samples.view_of(),
+            sample_offsets.view_of(),
+            sample_lens.view_of(),
             all_nframes.view_of(),
-            mut all_enc_out.items.slice_mut(0, all_enc_out.len()),
+            feat_offsets.view_of(),
+            total_feat_elems,
             out_offsets.view_of(),
             all_n_out_frames.view_of(),
+            total_out_elems,
+            me.fbank_tables.window.view_of(),
+            me.fbank_tables.bit_rev256.view_of(),
+            me.fbank_tables.tw256_re.view_of(),
+            me.fbank_tables.tw256_im.view_of(),
+            me.fbank_tables.unp_re.view_of(),
+            me.fbank_tables.unp_im.view_of(),
+            me.fbank_tables.mel_start.view_of(),
+            me.fbank_tables.mel_off.view_of(),
+            me.fbank_tables.mel_w.view_of(),
             mut out_tokens.items.slice_mut(0, out_tokens.len()),
             mut out_tok_lens.items.slice_mut(0, out_tok_lens.len()),
-            max_out_frames
+            max_out_frames,
+            mut timings.items.slice_mut(0, timings.len())
         )
-        ns_enc_total = std.perf.now_ns() - t_enc0
+        ns_fbank_total = timings[0]
+        ns_enc_total = timings[1]
         if edrc < 0 {
-            fail .InferenceFailed("parallel encode+decode inference failed")
+            fail .InferenceFailed("parallel fbank+encode+decode inference failed")
         }
         for oi in 0..n_items {
             let orig_idx = order[oi]
@@ -899,6 +901,42 @@ pub fn Recognizer.transcribe_parallel_batched_audio(mut me: Recognizer, items: [
             out_texts[orig_idx] = me.vocab.decode(out_tokens.items.slice(tbase, tbase + tlen), 0)
         }
     } else {
+        let all_samples = Vec.filled<f32>(if total_samples > 0 { total_samples } else { 1 }, 0.0)
+        for oi in 0..n_items {
+            let idx = order[oi]
+            let s_off = sample_offsets[oi]
+            if items[idx].sample_rate.to_u64() == SAMPLE_RATE {
+                Ort.copy_f32(mut all_samples.items.slice_mut(0, all_samples.len()), s_off, items[idx].samples.view_of())
+            } else {
+                Ort.copy_f32(mut all_samples.items.slice_mut(0, all_samples.len()), s_off, resampled_bufs[oi].view_of())
+            }
+        }
+        let all_feats = Vec.filled<f32>(if total_feat_elems > 0 { total_feat_elems } else { 1 }, 0.0)
+        let t_fb0 = std.perf.now_ns()
+        let fb_rc = Ort.parallel_fbank(
+            cpu_w,
+            all_samples.view_of(),
+            sample_offsets.view_of(),
+            sample_lens.view_of(),
+            all_nframes.view_of(),
+            feat_offsets.view_of(),
+            mut all_feats.items.slice_mut(0, all_feats.len()),
+            me.fbank_tables.window.view_of(),
+            me.fbank_tables.bit_rev256.view_of(),
+            me.fbank_tables.tw256_re.view_of(),
+            me.fbank_tables.tw256_im.view_of(),
+            me.fbank_tables.unp_re.view_of(),
+            me.fbank_tables.unp_im.view_of(),
+            me.fbank_tables.mel_start.view_of(),
+            me.fbank_tables.mel_off.view_of(),
+            me.fbank_tables.mel_w.view_of()
+        )
+        ns_fbank_total = std.perf.now_ns() - t_fb0
+        if fb_rc < 0 {
+            fail .InferenceFailed("parallel fbank extraction failed")
+        }
+
+        let all_enc_out = Vec.filled<f32>(if total_out_elems > 0 { total_out_elems } else { 1 }, 0.0)
         let t_enc0 = std.perf.now_ns()
         let rc = Ort.parallel_encode_batched(
             me.model_h,

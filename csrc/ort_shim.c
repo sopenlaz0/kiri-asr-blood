@@ -18,6 +18,7 @@
 #include <time.h>
 #include <dlfcn.h>
 #include <pthread.h>
+#include <sched.h>
 #include <unistd.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -26,7 +27,7 @@
 #define KIRI_MAX_BEAM 16
 #define KIRI_MAX_BATCH 256
 #define KIRI_MAX_MPS_STREAMS 8
-#define KIRI_MPS_RING 8
+#define KIRI_MPS_RING 16
 #define KIRI_SPEC_M 8
 
 typedef struct {
@@ -103,6 +104,12 @@ typedef struct {
     char* join_dec_name;
     char* join_out_name;
     KiriNativeRnnt* native_rnnt;
+    float* scratch_samples;
+    size_t scratch_samples_cap;
+    float* scratch_feats;
+    size_t scratch_feats_cap;
+    float* scratch_enc_out;
+    size_t scratch_enc_out_cap;
 
     char last_error[512];
 } KiriOrtModel;
@@ -235,6 +242,12 @@ typedef void (*MpsResetAllFn)(uint64_t);
 typedef void (*MpsResetSlotFn)(uint64_t, int32_t);
 typedef int32_t (*MpsEncodeChunkFn)(uint64_t, const float*, float*);
 typedef int32_t (*MpsEncodeChunksKFn)(uint64_t, int32_t, const float*, float*);
+typedef float* (*MpsGetXPtrFn)(uint64_t, int32_t, int32_t);
+typedef const float* (*MpsGetOutPtrFn)(uint64_t, int32_t, int32_t);
+typedef int32_t (*MpsSubmitHalfFn)(uint64_t, int32_t, int32_t);
+typedef int32_t (*MpsSubmitHalfResetsFn)(uint64_t, int32_t, int32_t, const int32_t*, int32_t);
+typedef int32_t (*MpsWaitHalfFn)(uint64_t, int32_t);
+typedef int32_t (*MpsIsFp16IoFn)(uint64_t);
 
 static void* g_mps_dl = NULL;
 static int g_mps_load_attempted = 0;
@@ -247,6 +260,12 @@ static MpsResetAllFn g_mps_reset_all = NULL;
 static MpsResetSlotFn g_mps_reset_slot = NULL;
 static MpsEncodeChunkFn g_mps_encode_chunk = NULL;
 static MpsEncodeChunksKFn g_mps_encode_chunks_k = NULL;
+static MpsGetXPtrFn g_mps_get_x_ptr = NULL;
+static MpsGetOutPtrFn g_mps_get_out_ptr = NULL;
+static MpsSubmitHalfFn g_mps_submit_half = NULL;
+static MpsSubmitHalfResetsFn g_mps_submit_half_resets = NULL;
+static MpsWaitHalfFn g_mps_wait_half = NULL;
+static MpsIsFp16IoFn g_mps_is_fp16_io = NULL;
 
 static int load_mps_lib(void) {
 #if defined(__APPLE__)
@@ -272,6 +291,12 @@ static int load_mps_lib(void) {
             g_mps_reset_slot = (MpsResetSlotFn)dlsym(g_mps_dl, "kiri_mps_reset_slot");
             g_mps_encode_chunk = (MpsEncodeChunkFn)dlsym(g_mps_dl, "kiri_mps_encode_chunk");
             g_mps_encode_chunks_k = (MpsEncodeChunksKFn)dlsym(g_mps_dl, "kiri_mps_encode_chunks_k");
+            g_mps_get_x_ptr = (MpsGetXPtrFn)dlsym(g_mps_dl, "kiri_mps_get_x_ptr");
+            g_mps_get_out_ptr = (MpsGetOutPtrFn)dlsym(g_mps_dl, "kiri_mps_get_out_ptr");
+            g_mps_submit_half = (MpsSubmitHalfFn)dlsym(g_mps_dl, "kiri_mps_submit_half");
+            g_mps_submit_half_resets = (MpsSubmitHalfResetsFn)dlsym(g_mps_dl, "kiri_mps_submit_half_resets");
+            g_mps_wait_half = (MpsWaitHalfFn)dlsym(g_mps_dl, "kiri_mps_wait_half");
+            g_mps_is_fp16_io = (MpsIsFp16IoFn)dlsym(g_mps_dl, "kiri_mps_is_fp16_io");
             if (g_mps_is_available && g_mps_load && g_mps_destroy && g_mps_reset_all && g_mps_reset_slot && g_mps_encode_chunk) {
                 return 0;
             }
@@ -595,7 +620,7 @@ static uint64_t get_mps_stream(KiriOrtModel* m, int32_t batch_size, int32_t stre
     uint64_t base = get_or_load_mps(m, batch_size);
     if (!base) return 0;
     if (stream_idx <= 0) return base;
-    if (stream_idx >= KIRI_MAX_MPS_STREAMS || !g_mps_clone_stream) return 0;
+    if (stream_idx >= KIRI_MAX_MPS_STREAMS) return 0;
     pthread_mutex_lock(&m->mps_mu);
     if (m->mps_stream_batch != batch_size) {
         for (int i = 1; i < KIRI_MAX_MPS_STREAMS; i++) {
@@ -607,7 +632,20 @@ static uint64_t get_mps_stream(KiriOrtModel* m, int32_t batch_size, int32_t stre
         m->mps_stream_batch = batch_size;
     }
     if (!m->mps_streams[stream_idx]) {
-        m->mps_streams[stream_idx] = g_mps_clone_stream(base);
+        // Load an independent MPSGraphExecutable per stream so concurrent GPU
+        // worker threads never serialize on a shared MPSGraphExecutable mutex.
+        uint64_t h = 0;
+        if (m->model_dir && g_mps_load) {
+            char path[1024];
+            snprintf(path, sizeof(path), "%s/encoder.n%d.mpsg", m->model_dir, batch_size);
+            if (access(path, R_OK) == 0) {
+                h = g_mps_load(path);
+            }
+        }
+        if (!h && g_mps_clone_stream) {
+            h = g_mps_clone_stream(base);
+        }
+        m->mps_streams[stream_idx] = h;
     }
     uint64_t out = m->mps_streams[stream_idx];
     pthread_mutex_unlock(&m->mps_mu);
@@ -1029,6 +1067,9 @@ fail:
         free(m->states[i].name);
         free(m->states[i].out_name);
     }
+    free(m->scratch_samples);
+    free(m->scratch_feats);
+    free(m->scratch_enc_out);
     free(m);
     return 0;
 }
@@ -1078,6 +1119,9 @@ void kiri_ort_model_destroy(uint64_t model_h) {
         free(m->states[i].name);
         free(m->states[i].out_name);
     }
+    free(m->scratch_samples);
+    free(m->scratch_feats);
+    free(m->scratch_enc_out);
     free(m);
 }
 
@@ -1964,9 +2008,42 @@ typedef struct {
     const uint64_t* out_offsets;
     size_t n_streams;
     size_t next_stream;
+    size_t tail_stream;
+    pthread_mutex_t sched_mu;
     int32_t error_code;
     ReadyDecodeQueue* decode_q;
+    const uint64_t* fbank_ready_frames;
 } ParallelEncodeCtx;
+
+static inline void wait_fbank_frames(ParallelEncodeCtx* ctx, size_t idx, size_t need_frames) {
+    if (!ctx->fbank_ready_frames) return;
+    while (__atomic_load_n(&ctx->fbank_ready_frames[idx], __ATOMIC_ACQUIRE) < (uint64_t)need_frames) {
+        sched_yield();
+    }
+}
+
+static int claim_next_stream(ParallelEncodeCtx* ctx, int from_tail, size_t* out_idx) {
+    pthread_mutex_lock(&ctx->sched_mu);
+    if (ctx->next_stream >= ctx->tail_stream) {
+        pthread_mutex_unlock(&ctx->sched_mu);
+        return 0;
+    }
+    if (from_tail) {
+        ctx->tail_stream--;
+        *out_idx = ctx->tail_stream;
+    } else {
+        *out_idx = ctx->next_stream++;
+    }
+    pthread_mutex_unlock(&ctx->sched_mu);
+    return 1;
+}
+
+static size_t remaining_unclaimed_streams(ParallelEncodeCtx* ctx) {
+    pthread_mutex_lock(&ctx->sched_mu);
+    size_t rem = (ctx->tail_stream > ctx->next_stream) ? (ctx->tail_stream - ctx->next_stream) : 0;
+    pthread_mutex_unlock(&ctx->sched_mu);
+    return rem;
+}
 
 typedef struct {
     ParallelEncodeCtx* ctx;
@@ -2084,6 +2161,7 @@ typedef struct {
     int32_t worker_id;
     int32_t batch_size;
     int32_t force_cpu;
+    int32_t from_tail;
     uint64_t mps_h;
 } ParallelBatchedWorkerArg;
 
@@ -2103,13 +2181,23 @@ static void* mps_batched_encode_worker(void* arg) {
     size_t cs = (size_t)m->chunk_shift;
     size_t chunk_in_elems = cf * 80;
     size_t chunk_out_elems = (size_t)m->enc_out_frames * (size_t)m->joiner_dim;
-    size_t ring = g_mps_encode_chunks_k ? (size_t)KIRI_MPS_RING : 1;
-    float* bx = (float*)calloc(ring * (size_t)B * chunk_in_elems, sizeof(float));
-    float* bo = (float*)calloc(ring * (size_t)B * chunk_out_elems, sizeof(float));
-    if (!bx || !bo) {
-        free(bx); free(bo);
-        __atomic_store_n(&ctx->error_code, -11, __ATOMIC_RELAXED);
-        return NULL;
+    int use_async = (g_mps_get_x_ptr && g_mps_get_out_ptr && g_mps_submit_half && g_mps_wait_half) ? 1 : 0;
+#if defined(__APPLE__) && defined(__aarch64__)
+    int use_fp16_io = (use_async && g_mps_is_fp16_io && g_mps_is_fp16_io(mps_h)) ? 1 : 0;
+#else
+    int use_fp16_io = 0;
+#endif
+    size_t ring = (use_async || g_mps_encode_chunks_k) ? (size_t)KIRI_MPS_RING : 1;
+    float* bx = NULL;
+    float* bo = NULL;
+    if (!use_async) {
+        bx = (float*)calloc(ring * (size_t)B * chunk_in_elems, sizeof(float));
+        bo = (float*)calloc(ring * (size_t)B * chunk_out_elems, sizeof(float));
+        if (!bx || !bo) {
+            free(bx); free(bo);
+            __atomic_store_n(&ctx->error_code, -11, __ATOMIC_RELAXED);
+            return NULL;
+        }
     }
 
     int64_t slot_stream[KIRI_MAX_BATCH];
@@ -2122,8 +2210,8 @@ static void* mps_batched_encode_worker(void* arg) {
         slot_head[s] = 0;
         slot_chunk[s] = 0;
         while (1) {
-            size_t idx = __atomic_fetch_add(&ctx->next_stream, 1, __ATOMIC_RELAXED);
-            if (idx >= ctx->n_streams) break;
+            size_t idx = 0;
+            if (!claim_next_stream(ctx, 0, &idx)) break;
             if ((size_t)ctx->n_frames[idx] >= cf) {
                 slot_stream[s] = (int64_t)idx;
                 active++;
@@ -2132,19 +2220,235 @@ static void* mps_batched_encode_worker(void* arg) {
         }
     }
 
+    int32_t refill_thresh = g_mps_submit_half_resets ? 1 : (B / 8);
+    if (refill_thresh < 1) refill_thresh = 1;
+
+    // Async double-buffered Metal command-buffer pipeline state
+    int pend_valid = 0;
+    int32_t pend_half = 0;
+    int32_t pend_K = 0;
+    int64_t pend_stream[KIRI_MAX_BATCH];
+    size_t pend_head[KIRI_MAX_BATCH];
+    size_t pend_chunk[KIRI_MAX_BATCH];
+    int32_t next_resets[KIRI_MAX_BATCH];
+    int32_t n_next_resets = 0;
+    int32_t next_half = 0;
+    int32_t burst_idx = 0;
+
     while (active > 0 && __atomic_load_n(&ctx->error_code, __ATOMIC_RELAXED) == 0) {
-        size_t min_rem = ring;
+        int32_t K = 1;
         if (ring > 1) {
+            size_t max_rem = 0;
+            int32_t finish_by_k[KIRI_MPS_RING + 1];
+            memset(finish_by_k, 0, sizeof(finish_by_k));
             for (int32_t s = 0; s < B; s++) {
                 if (slot_stream[s] < 0) continue;
                 size_t idx = (size_t)slot_stream[s];
                 size_t nf = (size_t)ctx->n_frames[idx];
                 size_t rem = (nf >= slot_head[s] + cf) ? (1 + (nf - slot_head[s] - cf) / cs) : 0;
-                if (rem < min_rem) min_rem = rem;
+                if (rem > max_rem) max_rem = rem;
+                if (rem >= 1 && rem <= ring) {
+                    finish_by_k[rem]++;
+                }
             }
-            if (min_rem < 1) min_rem = 1;
+            size_t cap_k = max_rem < ring ? max_rem : ring;
+            if (cap_k < 1) cap_k = 1;
+            if (remaining_unclaimed_streams(ctx) == 0) {
+                K = (int32_t)cap_k;
+            } else {
+                int32_t cum = 0;
+                K = (int32_t)cap_k;
+                for (size_t k = 1; k <= cap_k; k++) {
+                    cum += finish_by_k[k];
+                    if (cum >= refill_thresh) {
+                        K = (int32_t)k;
+                        break;
+                    }
+                }
+            }
+            // On Burst 0 with streaming fbank, launch immediately with K<=4 chunks (141 frames)
+            // so GPU starts ~4ms into the call while background CPU cores finish the rest of fbank.
+            if (burst_idx == 0 && ctx->fbank_ready_frames && K > 4) {
+                K = 4;
+            }
         }
-        int32_t K = (int32_t)min_rem;
+        burst_idx++;
+
+        if (use_async) {
+            int32_t cur_half = next_half;
+            next_half ^= 1;
+
+            // Zero-copy pack straight into Metal shared MTLBuffers for cur_half
+            for (int32_t r = 0; r < K; r++) {
+                void* bx_raw = (void*)g_mps_get_x_ptr(mps_h, cur_half, r);
+                for (int32_t s = 0; s < B; s++) {
+                    if (slot_stream[s] >= 0) {
+                        size_t idx = (size_t)slot_stream[s];
+                        size_t hpos = slot_head[s] + (size_t)r * cs;
+                        if (hpos + cf <= (size_t)ctx->n_frames[idx]) {
+                            wait_fbank_frames(ctx, idx, hpos + cf);
+                            const float* src = ctx->all_feats + ctx->feat_offsets[idx] + hpos * 80;
+#if defined(__APPLE__) && defined(__aarch64__)
+                            if (use_fp16_io) {
+                                __fp16* dst16 = ((__fp16*)bx_raw) + (size_t)s * chunk_in_elems;
+                                for (size_t j = 0; j < chunk_in_elems; j++) dst16[j] = (__fp16)src[j];
+                                continue;
+                            }
+#endif
+                            memcpy(((float*)bx_raw) + (size_t)s * chunk_in_elems, src, chunk_in_elems * sizeof(float));
+                            continue;
+                        }
+                    }
+#if defined(__APPLE__) && defined(__aarch64__)
+                    if (use_fp16_io) {
+                        memset(((__fp16*)bx_raw) + (size_t)s * chunk_in_elems, 0, chunk_in_elems * sizeof(__fp16));
+                        continue;
+                    }
+#endif
+                    memset(((float*)bx_raw) + (size_t)s * chunk_in_elems, 0, chunk_in_elems * sizeof(float));
+                }
+            }
+
+            // Submit cur_half (with optional GPU blit slot resets) BEFORE waiting on pend_half!
+            int32_t rc = g_mps_submit_half_resets
+                ? g_mps_submit_half_resets(mps_h, cur_half, K, next_resets, n_next_resets)
+                : g_mps_submit_half(mps_h, cur_half, K);
+            n_next_resets = 0;
+            if (rc < 0) {
+                __atomic_store_n(&ctx->error_code, rc, __ATOMIC_RELAXED);
+                break;
+            }
+
+            // Drain previous half while cur_half is already executing on Metal GPU
+            if (pend_valid) {
+                g_mps_wait_half(mps_h, pend_half);
+                for (int32_t s = 0; s < B; s++) {
+                    if (pend_stream[s] < 0) continue;
+                    size_t idx = (size_t)pend_stream[s];
+                    size_t nf = (size_t)ctx->n_frames[idx];
+                    size_t valid_r = 0;
+                    for (int32_t r = 0; r < pend_K; r++) {
+                        size_t hpos = pend_head[s] + (size_t)r * cs;
+                        if (hpos + cf > nf) break;
+                        const void* bo_raw = (const void*)g_mps_get_out_ptr(mps_h, pend_half, r);
+                        float* obase = ctx->all_enc_out + ctx->out_offsets[idx] + (pend_chunk[s] + (size_t)r) * chunk_out_elems;
+#if defined(__APPLE__) && defined(__aarch64__)
+                        if (use_fp16_io) {
+                            const __fp16* src16 = ((const __fp16*)bo_raw) + (size_t)s * chunk_out_elems;
+                            for (size_t j = 0; j < chunk_out_elems; j++) obase[j] = (float)src16[j];
+                        } else
+#endif
+                        {
+                            memcpy(obase, ((const float*)bo_raw) + (size_t)s * chunk_out_elems, chunk_out_elems * sizeof(float));
+                        }
+                        valid_r++;
+                    }
+                    if (pend_head[s] + valid_r * cs + cf > nf) {
+                        ready_q_push(ctx->decode_q, idx);
+                    }
+                }
+                pend_valid = 0;
+            }
+
+            // Snapshot cur_half metadata and advance slot positions
+            int any_finished = 0;
+            for (int32_t s = 0; s < B; s++) {
+                pend_stream[s] = slot_stream[s];
+                pend_head[s] = slot_head[s];
+                pend_chunk[s] = slot_chunk[s];
+                if (slot_stream[s] < 0) continue;
+                size_t idx = (size_t)slot_stream[s];
+                size_t nf = (size_t)ctx->n_frames[idx];
+                size_t valid_r = 0;
+                for (int32_t r = 0; r < K; r++) {
+                    if (slot_head[s] + (size_t)r * cs + cf > nf) break;
+                    valid_r++;
+                }
+                slot_head[s] += valid_r * cs;
+                slot_chunk[s] += valid_r;
+                if (slot_head[s] + cf > nf) {
+                    any_finished = 1;
+                }
+            }
+            pend_valid = 1;
+            pend_half = cur_half;
+            pend_K = K;
+
+            if (any_finished) {
+                if (g_mps_submit_half_resets) {
+                    // Zero-drain path: claim next streams immediately and defer slot resets
+                    // to the GPU MTLBlitCommandEncoder at the start of the next command buffer!
+                    for (int32_t s = 0; s < B; s++) {
+                        if (slot_stream[s] < 0) continue;
+                        size_t idx = (size_t)slot_stream[s];
+                        if (slot_head[s] + cf > (size_t)ctx->n_frames[idx]) {
+                            slot_stream[s] = -1;
+                            slot_head[s] = 0;
+                            slot_chunk[s] = 0;
+                            while (1) {
+                                size_t nidx = 0;
+                                if (!claim_next_stream(ctx, 0, &nidx)) {
+                                    active--;
+                                    break;
+                                }
+                                if ((size_t)ctx->n_frames[nidx] >= cf) {
+                                    slot_stream[s] = (int64_t)nidx;
+                                    next_resets[n_next_resets++] = s;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                } else if (remaining_unclaimed_streams(ctx) > 0) {
+                    g_mps_wait_half(mps_h, pend_half);
+                    for (int32_t s = 0; s < B; s++) {
+                        if (pend_stream[s] < 0) continue;
+                        size_t idx = (size_t)pend_stream[s];
+                        size_t nf = (size_t)ctx->n_frames[idx];
+                        size_t valid_r = 0;
+                        for (int32_t r = 0; r < pend_K; r++) {
+                            size_t hpos = pend_head[s] + (size_t)r * cs;
+                            if (hpos + cf > nf) break;
+                            const float* bo_r = g_mps_get_out_ptr(mps_h, pend_half, r);
+                            float* obase = ctx->all_enc_out + ctx->out_offsets[idx] + (pend_chunk[s] + (size_t)r) * chunk_out_elems;
+                            memcpy(obase, bo_r + (size_t)s * chunk_out_elems, chunk_out_elems * sizeof(float));
+                            valid_r++;
+                        }
+                        if (pend_head[s] + valid_r * cs + cf > nf) {
+                            ready_q_push(ctx->decode_q, idx);
+                            slot_stream[s] = -1;
+                            slot_head[s] = 0;
+                            slot_chunk[s] = 0;
+                            while (1) {
+                                size_t nidx = 0;
+                                if (!claim_next_stream(ctx, 0, &nidx)) {
+                                    active--;
+                                    break;
+                                }
+                                if ((size_t)ctx->n_frames[nidx] >= cf) {
+                                    slot_stream[s] = (int64_t)nidx;
+                                    g_mps_reset_slot(mps_h, s);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    pend_valid = 0;
+                } else {
+                    for (int32_t s = 0; s < B; s++) {
+                        if (slot_stream[s] < 0) continue;
+                        size_t idx = (size_t)slot_stream[s];
+                        if (slot_head[s] + cf > (size_t)ctx->n_frames[idx]) {
+                            slot_stream[s] = -1;
+                            slot_head[s] = 0;
+                            slot_chunk[s] = 0;
+                            active--;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
 
         for (int32_t r = 0; r < K; r++) {
             float* bx_r = bx + (size_t)r * (size_t)B * chunk_in_elems;
@@ -2152,8 +2456,14 @@ static void* mps_batched_encode_worker(void* arg) {
                 float* dst = bx_r + (size_t)s * chunk_in_elems;
                 if (slot_stream[s] >= 0) {
                     size_t idx = (size_t)slot_stream[s];
-                    const float* src = ctx->all_feats + ctx->feat_offsets[idx] + (slot_head[s] + (size_t)r * cs) * 80;
-                    memcpy(dst, src, chunk_in_elems * sizeof(float));
+                    size_t hpos = slot_head[s] + (size_t)r * cs;
+                    if (hpos + cf <= (size_t)ctx->n_frames[idx]) {
+                        wait_fbank_frames(ctx, idx, hpos + cf);
+                        const float* src = ctx->all_feats + ctx->feat_offsets[idx] + hpos * 80;
+                        memcpy(dst, src, chunk_in_elems * sizeof(float));
+                    } else {
+                        memset(dst, 0, chunk_in_elems * sizeof(float));
+                    }
                 } else {
                     memset(dst, 0, chunk_in_elems * sizeof(float));
                 }
@@ -2171,21 +2481,26 @@ static void* mps_batched_encode_worker(void* arg) {
         for (int32_t s = 0; s < B; s++) {
             if (slot_stream[s] < 0) continue;
             size_t idx = (size_t)slot_stream[s];
+            size_t nf = (size_t)ctx->n_frames[idx];
+            size_t valid_r = 0;
             for (int32_t r = 0; r < K; r++) {
+                size_t hpos = slot_head[s] + (size_t)r * cs;
+                if (hpos + cf > nf) break;
                 float* obase = ctx->all_enc_out + ctx->out_offsets[idx] + (slot_chunk[s] + (size_t)r) * chunk_out_elems;
                 const float* src = bo + ((size_t)r * (size_t)B + (size_t)s) * chunk_out_elems;
                 memcpy(obase, src, chunk_out_elems * sizeof(float));
+                valid_r++;
             }
-            slot_head[s] += (size_t)K * cs;
-            slot_chunk[s] += (size_t)K;
-            if (slot_head[s] + cf > (size_t)ctx->n_frames[idx]) {
+            slot_head[s] += valid_r * cs;
+            slot_chunk[s] += valid_r;
+            if (slot_head[s] + cf > nf) {
                 ready_q_push(ctx->decode_q, idx);
                 slot_stream[s] = -1;
                 slot_head[s] = 0;
                 slot_chunk[s] = 0;
                 while (1) {
-                    size_t nidx = __atomic_fetch_add(&ctx->next_stream, 1, __ATOMIC_RELAXED);
-                    if (nidx >= ctx->n_streams) {
+                    size_t nidx = 0;
+                    if (!claim_next_stream(ctx, 0, &nidx)) {
                         active--;
                         break;
                     }
@@ -2194,6 +2509,37 @@ static void* mps_batched_encode_worker(void* arg) {
                         g_mps_reset_slot(mps_h, s);
                         break;
                     }
+                }
+            }
+        }
+    }
+
+    if (use_async && pend_valid) {
+        g_mps_wait_half(mps_h, pend_half);
+        if (__atomic_load_n(&ctx->error_code, __ATOMIC_RELAXED) == 0) {
+            for (int32_t s = 0; s < B; s++) {
+                if (pend_stream[s] < 0) continue;
+                size_t idx = (size_t)pend_stream[s];
+                size_t nf = (size_t)ctx->n_frames[idx];
+                size_t valid_r = 0;
+                for (int32_t r = 0; r < pend_K; r++) {
+                    size_t hpos = pend_head[s] + (size_t)r * cs;
+                    if (hpos + cf > nf) break;
+                    const void* bo_raw = (const void*)g_mps_get_out_ptr(mps_h, pend_half, r);
+                    float* obase = ctx->all_enc_out + ctx->out_offsets[idx] + (pend_chunk[s] + (size_t)r) * chunk_out_elems;
+#if defined(__APPLE__) && defined(__aarch64__)
+                    if (use_fp16_io) {
+                        const __fp16* src16 = ((const __fp16*)bo_raw) + (size_t)s * chunk_out_elems;
+                        for (size_t j = 0; j < chunk_out_elems; j++) obase[j] = (float)src16[j];
+                    } else
+#endif
+                    {
+                        memcpy(obase, ((const float*)bo_raw) + (size_t)s * chunk_out_elems, chunk_out_elems * sizeof(float));
+                    }
+                    valid_r++;
+                }
+                if (pend_head[s] + valid_r * cs + cf > nf) {
+                    ready_q_push(ctx->decode_q, idx);
                 }
             }
         }
@@ -2209,6 +2555,7 @@ static void* parallel_batched_encode_worker(void* arg) {
     ParallelEncodeCtx* ctx = wa->ctx;
     int32_t wid = wa->worker_id;
     int32_t B = wa->batch_size;
+    int32_t from_tail = wa->from_tail;
     KiriOrtModel* m = (KiriOrtModel*)(uintptr_t)ctx->model_h;
     if (wid > 0 && wid < 64 && m->enc_pool[wid] == NULL) {
         m->enc_pool[wid] = create_extra_enc_session_ex(m, wa->force_cpu);
@@ -2263,8 +2610,8 @@ static void* parallel_batched_encode_worker(void* arg) {
         slot_head[s] = 0;
         slot_chunk[s] = 0;
         while (1) {
-            size_t idx = __atomic_fetch_add(&ctx->next_stream, 1, __ATOMIC_RELAXED);
-            if (idx >= ctx->n_streams) break;
+            size_t idx = 0;
+            if (!claim_next_stream(ctx, from_tail, &idx)) break;
             if ((size_t)ctx->n_frames[idx] >= cf) {
                 slot_stream[s] = (int64_t)idx;
                 active++;
@@ -2278,6 +2625,7 @@ static void* parallel_batched_encode_worker(void* arg) {
             float* dst = bx + (size_t)s * chunk_in_elems;
             if (slot_stream[s] >= 0) {
                 size_t idx = (size_t)slot_stream[s];
+                wait_fbank_frames(ctx, idx, slot_head[s] + cf);
                 const float* src = ctx->all_feats + ctx->feat_offsets[idx] + slot_head[s] * 80;
                 memcpy(dst, src, chunk_in_elems * sizeof(float));
             } else {
@@ -2307,8 +2655,8 @@ static void* parallel_batched_encode_worker(void* arg) {
                 slot_head[s] = 0;
                 slot_chunk[s] = 0;
                 while (1) {
-                    size_t nidx = __atomic_fetch_add(&ctx->next_stream, 1, __ATOMIC_RELAXED);
-                    if (nidx >= ctx->n_streams) {
+                    size_t nidx = 0;
+                    if (!claim_next_stream(ctx, from_tail, &nidx)) {
                         active--;
                         break;
                     }
@@ -2346,7 +2694,8 @@ static int32_t parallel_encode_batched_core(
     const uint64_t* n_frames, size_t n_frames_len,
     float* all_enc_out, size_t all_enc_out_len,
     const uint64_t* out_offsets, size_t out_offsets_len,
-    ReadyDecodeQueue* decode_q
+    ReadyDecodeQueue* decode_q,
+    const uint64_t* fbank_ready_frames
 ) {
     if (batch_size <= 1) {
         return kiri_ort_parallel_encode_streams(
@@ -2375,13 +2724,29 @@ static int32_t parallel_encode_batched_core(
     ctx.out_offsets = out_offsets;
     ctx.n_streams = n_streams;
     ctx.next_stream = 0;
+    ctx.tail_stream = n_streams;
+    pthread_mutex_init(&ctx.sched_mu, NULL);
     ctx.error_code = 0;
     ctx.decode_q = decode_q;
+    ctx.fbank_ready_frames = fbank_ready_frames;
 
     // Multi-stream lock-free Metal GPU (provider=3) and Hybrid Metal GPU + CPU INT8 (provider=5)
     if ((m->provider_id == 3 || m->provider_id == 5) && get_or_load_mps(m, batch_size) != 0) {
-        int32_t max_gpu = (m->provider_id == 5) ? 3 : 3;
-        int32_t G = w < max_gpu ? w : max_gpu;
+        int32_t max_gpu = (m->provider_id == 5) ? 1 : (num_workers > 0 ? KIRI_MAX_MPS_STREAMS : 2);
+        if (m->provider_id == 5) {
+            const char* hg = getenv("KIRI_HYBRID_GPU");
+            if (hg && hg[0]) {
+                int v = atoi(hg);
+                if (v >= 1 && v <= KIRI_MAX_MPS_STREAMS) max_gpu = v;
+            }
+        } else {
+            const char* mg = getenv("KIRI_METAL_STREAMS");
+            if (mg && mg[0]) {
+                int v = atoi(mg);
+                if (v >= 1 && v <= KIRI_MAX_MPS_STREAMS) max_gpu = v;
+            }
+        }
+        int32_t G = (m->provider_id == 5) ? max_gpu : (w < max_gpu ? w : max_gpu);
         int32_t max_useful = (int32_t)((n_streams + (size_t)batch_size - 1) / (size_t)batch_size);
         if (G > max_useful) G = max_useful;
         if (G < 1) G = 1;
@@ -2394,8 +2759,15 @@ static int32_t parallel_encode_batched_core(
         }
         if (actual_G > 0) {
             int32_t W_cpu = 0;
-            if (m->provider_id == 5 && n_streams > (size_t)batch_size && w > actual_G) {
-                W_cpu = w - actual_G;
+            if (m->provider_id == 5 && n_streams > (size_t)batch_size) {
+                const char* hc = getenv("KIRI_HYBRID_CPU");
+                if (hc && hc[0]) {
+                    int v = atoi(hc);
+                    if (v >= 0) W_cpu = v;
+                } else if (w > actual_G) {
+                    W_cpu = w - actual_G;
+                    if (W_cpu > 2) W_cpu = 2;
+                }
                 if (W_cpu > 32) W_cpu = 32;
                 if (W_cpu > m->enc_pool_size) m->enc_pool_size = W_cpu;
             }
@@ -2406,8 +2778,10 @@ static int32_t parallel_encode_batched_core(
                 wargs[0].worker_id = 0;
                 wargs[0].batch_size = batch_size;
                 wargs[0].force_cpu = 0;
+                wargs[0].from_tail = 0;
                 wargs[0].mps_h = gpu_handles[0];
                 mps_batched_encode_worker(&wargs[0]);
+                pthread_mutex_destroy(&ctx.sched_mu);
                 return ctx.error_code;
             }
             pthread_t threads[64];
@@ -2417,17 +2791,24 @@ static int32_t parallel_encode_batched_core(
                 wargs[spawned].worker_id = g;
                 wargs[spawned].batch_size = batch_size;
                 wargs[spawned].force_cpu = 0;
+                wargs[spawned].from_tail = 0;
                 wargs[spawned].mps_h = gpu_handles[g];
                 if (pthread_create(&threads[spawned], NULL, mps_batched_encode_worker, &wargs[spawned]) == 0) {
                     spawned++;
                 }
             }
             int32_t cpu_batch = batch_size >= 4 ? 4 : batch_size;
+            const char* hcb = getenv("KIRI_HYBRID_CPU_BATCH");
+            if (hcb && hcb[0]) {
+                int v = atoi(hcb);
+                if (v >= 1 && v <= KIRI_MAX_BATCH) cpu_batch = v;
+            }
             for (int32_t c = 0; c < W_cpu; c++) {
                 wargs[spawned].ctx = &ctx;
                 wargs[spawned].worker_id = c;
                 wargs[spawned].batch_size = cpu_batch;
                 wargs[spawned].force_cpu = 1;
+                wargs[spawned].from_tail = 1; // Shortest recordings first: zero CPU tail stragglers
                 wargs[spawned].mps_h = 0;
                 if (pthread_create(&threads[spawned], NULL, parallel_batched_encode_worker, &wargs[spawned]) == 0) {
                     spawned++;
@@ -2436,6 +2817,7 @@ static int32_t parallel_encode_batched_core(
             for (int32_t i = 0; i < spawned; i++) {
                 pthread_join(threads[i], NULL);
             }
+            pthread_mutex_destroy(&ctx.sched_mu);
             return ctx.error_code;
         }
     }
@@ -2450,8 +2832,10 @@ static int32_t parallel_encode_batched_core(
         wargs[0].worker_id = 0;
         wargs[0].batch_size = batch_size;
         wargs[0].force_cpu = use_force_cpu;
+        wargs[0].from_tail = 0;
         wargs[0].mps_h = 0;
         parallel_batched_encode_worker(&wargs[0]);
+        pthread_mutex_destroy(&ctx.sched_mu);
         return ctx.error_code;
     }
 
@@ -2462,6 +2846,7 @@ static int32_t parallel_encode_batched_core(
         wargs[i].worker_id = i;
         wargs[i].batch_size = batch_size;
         wargs[i].force_cpu = use_force_cpu;
+        wargs[i].from_tail = 0;
         wargs[i].mps_h = 0;
         if (pthread_create(&threads[i], NULL, parallel_batched_encode_worker, &wargs[i]) == 0) {
             spawned++;
@@ -2470,7 +2855,149 @@ static int32_t parallel_encode_batched_core(
     for (int32_t i = 0; i < spawned; i++) {
         pthread_join(threads[i], NULL);
     }
+    pthread_mutex_destroy(&ctx.sched_mu);
     return ctx.error_code;
+}
+
+void kiri_ort_copy_f32(float* dst, size_t dst_len, uint64_t dst_off, const float* src, size_t src_len) {
+    if (!dst || !src || src_len == 0) return;
+    if ((size_t)dst_off >= dst_len) return;
+    size_t n = src_len;
+    if ((size_t)dst_off + n > dst_len) n = dst_len - (size_t)dst_off;
+    memcpy(dst + dst_off, src, n * sizeof(float));
+}
+
+int32_t kiri_ort_model_alloc_samples(uint64_t model_h, uint64_t total_samples) {
+    if (!model_h) return -1;
+    KiriOrtModel* m = (KiriOrtModel*)(uintptr_t)model_h;
+    size_t req = (size_t)(total_samples > 0 ? total_samples : 1);
+    if (req > m->scratch_samples_cap) {
+        float* ns = (float*)realloc(m->scratch_samples, req * sizeof(float));
+        if (!ns) return -11;
+        m->scratch_samples = ns;
+        m->scratch_samples_cap = req;
+    }
+    return 0;
+}
+
+void kiri_ort_model_copy_samples(
+    uint64_t model_h,
+    uint64_t dst_off,
+    const float* src, size_t src_len,
+    uint64_t tail_zeros
+) {
+    if (!model_h) return;
+    KiriOrtModel* m = (KiriOrtModel*)(uintptr_t)model_h;
+    if (!m->scratch_samples || (size_t)dst_off >= m->scratch_samples_cap) return;
+    size_t avail = m->scratch_samples_cap - (size_t)dst_off;
+    size_t n = src_len < avail ? src_len : avail;
+    if (src && n > 0) {
+        memcpy(m->scratch_samples + dst_off, src, n * sizeof(float));
+    }
+    size_t z = (size_t)tail_zeros;
+    if (z > avail - n) z = avail - n;
+    if (z > 0) {
+        memset(m->scratch_samples + dst_off + n, 0, z * sizeof(float));
+    }
+}
+
+// Fast exact Kaldi Hann-windowed sinc resampler (matches src/resample.blood) directly into m->scratch_samples.
+uint64_t kiri_ort_model_resample_into_samples(
+    uint64_t model_h,
+    uint64_t dst_off,
+    const float* src, size_t src_len,
+    uint64_t rate_in,
+    uint64_t rate_out,
+    uint64_t tail_zeros
+) {
+    if (!model_h || !src || rate_in == 0 || rate_out == 0) return 0;
+    KiriOrtModel* m = (KiriOrtModel*)(uintptr_t)model_h;
+    uint64_t n_in = (uint64_t)src_len + tail_zeros;
+    uint64_t n_out = (uint64_t)floor(((double)n_in * (double)rate_out) / (double)rate_in);
+    if (!m->scratch_samples || (size_t)dst_off >= m->scratch_samples_cap) return n_out;
+    size_t avail = m->scratch_samples_cap - (size_t)dst_off;
+    if ((size_t)n_out > avail) n_out = (uint64_t)avail;
+    float* dst = m->scratch_samples + dst_off;
+
+    const double zeros = 6.0;
+    uint64_t min_r = rate_in < rate_out ? rate_in : rate_out;
+    double cutoff = 0.99 * 0.5 * (double)min_r;
+    double width = zeros / (2.0 * cutoff);
+    int64_t half = (int64_t)ceil(width * (double)rate_in);
+    uint64_t taps = (uint64_t)(2 * half + 2);
+    uint64_t a = rate_in, b = rate_out;
+    while (b != 0) { uint64_t t = a % b; a = b; b = t; }
+    uint64_t up = rate_out / a;
+
+    const double pi = 3.14159265358979323846;
+    const double r_in_f = (double)rate_in;
+    const double r_out_f = (double)rate_out;
+    const double ratio = r_in_f / r_out_f;
+
+    if (up <= 1024) {
+        float* poly = (float*)malloc((size_t)(up * taps) * sizeof(float));
+        if (!poly) return 0;
+        for (uint64_t phase = 0; phase < up; phase++) {
+            double t = (double)phase / r_out_f;
+            int64_t centre = (int64_t)floor(t * r_in_f);
+            float* wp = poly + phase * taps;
+            for (uint64_t ti = 0; ti < taps; ti++) {
+                int64_t idx = centre + (int64_t)ti - half;
+                double dt = t - (double)idx / r_in_f;
+                double adt = dt < 0.0 ? -dt : dt;
+                if (adt >= width) {
+                    wp[ti] = 0.0f;
+                } else {
+                    double x = 2.0 * cutoff * dt;
+                    double ax = x < 0.0 ? -x : x;
+                    double s = (ax < 1e-12) ? 1.0 : (sin(pi * x) / (pi * x));
+                    double hann = 0.5 * (1.0 + cos(pi * dt / width));
+                    wp[ti] = (float)((2.0 * cutoff * s * hann) / r_in_f);
+                }
+            }
+        }
+        int64_t src_len_i = (int64_t)src_len;
+        for (uint64_t k = 0; k < n_out; k++) {
+            int64_t centre = (int64_t)floor((double)k * ratio);
+            const float* wp = poly + (k % up) * taps;
+            int64_t base = centre - half;
+            float acc = 0.0f;
+            if (base >= 0 && base + (int64_t)taps <= src_len_i) {
+                const float* sp = src + base;
+                for (uint64_t ti = 0; ti < taps; ti++) acc += sp[ti] * wp[ti];
+            } else {
+                for (uint64_t ti = 0; ti < taps; ti++) {
+                    int64_t pos = base + (int64_t)ti;
+                    if (pos >= 0 && pos < src_len_i) acc += src[pos] * wp[ti];
+                }
+            }
+            dst[k] = acc;
+        }
+        free(poly);
+    } else {
+        int64_t src_len_i = (int64_t)src_len;
+        for (uint64_t k = 0; k < n_out; k++) {
+            double t = (double)k / r_out_f;
+            int64_t centre = (int64_t)floor(t * r_in_f);
+            double acc = 0.0;
+            for (uint64_t ti = 0; ti < taps; ti++) {
+                int64_t pos = centre + (int64_t)ti - half;
+                if (pos >= 0 && pos < src_len_i) {
+                    double dt = t - (double)pos / r_in_f;
+                    double adt = dt < 0.0 ? -dt : dt;
+                    if (adt < width) {
+                        double x = 2.0 * cutoff * dt;
+                        double ax = x < 0.0 ? -x : x;
+                        double s = (ax < 1e-12) ? 1.0 : (sin(pi * x) / (pi * x));
+                        double hann = 0.5 * (1.0 + cos(pi * dt / width));
+                        acc += (double)src[pos] * ((2.0 * cutoff * s * hann) / r_in_f);
+                    }
+                }
+            }
+            dst[k] = (float)acc;
+        }
+    }
+    return n_out;
 }
 
 // ============================================================================
@@ -2494,7 +3021,13 @@ typedef struct {
     const uint64_t* mel_off;
     const float* mel_w;
     size_t n_streams;
+    size_t end_stream;
     size_t next_stream;
+    size_t bg_w1_next;
+    size_t bg_w1_end;
+    uint64_t frame_start;
+    uint64_t frame_limit;
+    uint64_t* ready_frames;
 } ParallelFbankCtx;
 
 static inline uint64_t fbank_reflect_idx(int64_t idx, int64_t n) {
@@ -2505,10 +3038,150 @@ static inline uint64_t fbank_reflect_idx(int64_t idx, int64_t n) {
     return (uint64_t)idx;
 }
 
-static void* parallel_fbank_worker(void* arg) {
-    ParallelFbankCtx* ctx = (ParallelFbankCtx*)arg;
+static void fbank_compute_stream_range(
+    const ParallelFbankCtx* ctx,
+    size_t s,
+    uint64_t f_start,
+    uint64_t f_end,
+    float frame_buf[400],
+    float fft_re[256],
+    float fft_im[256],
+    float power[256]
+) {
     const float preemph = 0.97f;
     const float log_eps = 1.1920929e-7f;
+    const float* samples = ctx->all_samples + ctx->sample_offsets[s];
+    int64_t n = (int64_t)ctx->sample_lens[s];
+    uint64_t nf = ctx->n_frames[s];
+    float* dst_base = ctx->all_feats + ctx->feat_offsets[s];
+    if (n <= 0 || nf == 0) {
+        if (ctx->ready_frames) __atomic_store_n(&ctx->ready_frames[s], nf, __ATOMIC_RELEASE);
+        return;
+    }
+    if (f_end == 0 || f_end > nf) f_end = nf;
+    if (f_start >= f_end) {
+        if (ctx->ready_frames) __atomic_store_n(&ctx->ready_frames[s], nf, __ATOMIC_RELEASE);
+        return;
+    }
+    for (uint64_t f = f_start; f < f_end; f++) {
+        int64_t start = (int64_t)(f * 160ULL) + 80 - 200;
+        float sum = 0.0f;
+        if (start >= 0 && start + 400 <= n) {
+            const float* sp = samples + start;
+            for (int i = 0; i < 400; i++) {
+                float v = sp[i];
+                frame_buf[i] = v;
+                sum += v;
+            }
+        } else {
+            for (int i = 0; i < 400; i++) {
+                float v = samples[fbank_reflect_idx(start + i, n)];
+                frame_buf[i] = v;
+                sum += v;
+            }
+        }
+        float mean = sum * (1.0f / 400.0f);
+
+        for (int k = 200; k < 256; k++) {
+            uint64_t br = ctx->bit_rev256[k];
+            fft_re[br] = 0.0f;
+            fft_im[br] = 0.0f;
+        }
+
+        float prev = frame_buf[0] - mean;
+        float x0 = prev * (1.0f - preemph) * ctx->window[0];
+        float cur1 = frame_buf[1] - mean;
+        float x1 = (cur1 - preemph * prev) * ctx->window[1];
+        prev = cur1;
+        uint64_t br0 = ctx->bit_rev256[0];
+        fft_re[br0] = x0;
+        fft_im[br0] = x1;
+
+        for (int k = 1; k < 200; k++) {
+            int idx = k * 2;
+            float c_even = frame_buf[idx] - mean;
+            float v_even = (c_even - preemph * prev) * ctx->window[idx];
+            float c_odd = frame_buf[idx + 1] - mean;
+            float v_odd = (c_odd - preemph * c_even) * ctx->window[idx + 1];
+            prev = c_odd;
+            uint64_t br = ctx->bit_rev256[k];
+            fft_re[br] = v_even;
+            fft_im[br] = v_odd;
+        }
+
+        for (int len = 2; len <= 256; len <<= 1) {
+            int half = len >> 1;
+            int step = 256 / len;
+            for (int i = 0; i < 256; i += len) {
+                int k = 0;
+                for (int j = 0; j < half; j++) {
+                    float wr = ctx->tw256_re[k];
+                    float wi = ctx->tw256_im[k];
+                    int idx1 = i + j;
+                    int idx2 = idx1 + half;
+                    float tr = fft_re[idx2] * wr - fft_im[idx2] * wi;
+                    float ti = fft_re[idx2] * wi + fft_im[idx2] * wr;
+                    float ur = fft_re[idx1];
+                    float ui = fft_im[idx1];
+                    fft_re[idx1] = ur + tr;
+                    fft_im[idx1] = ui + ti;
+                    fft_re[idx2] = ur - tr;
+                    fft_im[idx2] = ui - ti;
+                    k += step;
+                }
+            }
+        }
+
+        float dc = fft_re[0] + fft_im[0];
+        power[0] = dc * dc;
+        for (int k = 1; k < 128; k++) {
+            int nk = 256 - k;
+            float zk_r = fft_re[k], zk_i = fft_im[k];
+            float zn_r = fft_re[nk], zn_i = fft_im[nk];
+            float er = 0.5f * (zk_r + zn_r);
+            float ei = 0.5f * (zk_i - zn_i);
+            float or_ = 0.5f * (zk_i + zn_i);
+            float oi = -0.5f * (zk_r - zn_r);
+            float wr = ctx->unp_re[k], wi = ctx->unp_im[k];
+            float tr = or_ * wr - oi * wi;
+            float ti = or_ * wi + oi * wr;
+            float xk_r = er + tr, xk_i = ei + ti;
+            power[k] = xk_r * xk_r + xk_i * xk_i;
+            float xnk_r = er - tr, xnk_i = -(ei - ti);
+            power[nk] = xnk_r * xnk_r + xnk_i * xnk_i;
+        }
+        float r128 = fft_re[128], i128 = fft_im[128];
+        power[128] = r128 * r128 + i128 * i128;
+
+        float* out_row = dst_base + f * 80ULL;
+        for (int m = 0; m < 80; m++) {
+            uint64_t b = ctx->mel_start[m];
+            uint64_t w0 = ctx->mel_off[m];
+            uint64_t w1 = ctx->mel_off[m + 1];
+            float energy = 0.0f;
+            for (uint64_t wi = w0; wi < w1; wi++) {
+                energy += power[b] * ctx->mel_w[wi];
+                b++;
+            }
+            out_row[m] = energy < log_eps ? log_eps : energy;
+        }
+        if (g_vvlogf) {
+            int n80 = 80;
+            g_vvlogf(out_row, out_row, &n80);
+        } else {
+            for (int m = 0; m < 80; m++) out_row[m] = logf(out_row[m]);
+        }
+        if (ctx->ready_frames && ((f & 63ULL) == 63ULL)) {
+            __atomic_store_n(&ctx->ready_frames[s], f + 1, __ATOMIC_RELEASE);
+        }
+    }
+    if (ctx->ready_frames) {
+        __atomic_store_n(&ctx->ready_frames[s], f_end, __ATOMIC_RELEASE);
+    }
+}
+
+static void* parallel_fbank_worker(void* arg) {
+    ParallelFbankCtx* ctx = (ParallelFbankCtx*)arg;
     float frame_buf[400];
     float fft_re[256];
     float fft_im[256];
@@ -2516,123 +3189,30 @@ static void* parallel_fbank_worker(void* arg) {
 
     while (1) {
         size_t s = __atomic_fetch_add(&ctx->next_stream, 1, __ATOMIC_RELAXED);
-        if (s >= ctx->n_streams) break;
+        if (s >= ctx->end_stream) break;
+        fbank_compute_stream_range(ctx, s, ctx->frame_start, ctx->frame_limit, frame_buf, fft_re, fft_im, power);
+    }
+    return NULL;
+}
 
-        const float* samples = ctx->all_samples + ctx->sample_offsets[s];
-        int64_t n = (int64_t)ctx->sample_lens[s];
-        uint64_t nf = ctx->n_frames[s];
-        float* dst_base = ctx->all_feats + ctx->feat_offsets[s];
-        if (n <= 0 || nf == 0) continue;
+static void* parallel_fbank_bg_worker(void* arg) {
+    ParallelFbankCtx* ctx = (ParallelFbankCtx*)arg;
+    float frame_buf[400];
+    float fft_re[256];
+    float fft_im[256];
+    float power[256];
 
-        for (uint64_t f = 0; f < nf; f++) {
-            int64_t start = (int64_t)(f * 160ULL) + 80 - 200;
-            float sum = 0.0f;
-            if (start >= 0 && start + 400 <= n) {
-                const float* sp = samples + start;
-                for (int i = 0; i < 400; i++) {
-                    float v = sp[i];
-                    frame_buf[i] = v;
-                    sum += v;
-                }
-            } else {
-                for (int i = 0; i < 400; i++) {
-                    float v = samples[fbank_reflect_idx(start + i, n)];
-                    frame_buf[i] = v;
-                    sum += v;
-                }
-            }
-            float mean = sum * (1.0f / 400.0f);
-
-            for (int k = 200; k < 256; k++) {
-                uint64_t br = ctx->bit_rev256[k];
-                fft_re[br] = 0.0f;
-                fft_im[br] = 0.0f;
-            }
-
-            float prev = frame_buf[0] - mean;
-            float x0 = prev * (1.0f - preemph) * ctx->window[0];
-            float cur1 = frame_buf[1] - mean;
-            float x1 = (cur1 - preemph * prev) * ctx->window[1];
-            prev = cur1;
-            uint64_t br0 = ctx->bit_rev256[0];
-            fft_re[br0] = x0;
-            fft_im[br0] = x1;
-
-            for (int k = 1; k < 200; k++) {
-                int idx = k * 2;
-                float c_even = frame_buf[idx] - mean;
-                float v_even = (c_even - preemph * prev) * ctx->window[idx];
-                float c_odd = frame_buf[idx + 1] - mean;
-                float v_odd = (c_odd - preemph * c_even) * ctx->window[idx + 1];
-                prev = c_odd;
-                uint64_t br = ctx->bit_rev256[k];
-                fft_re[br] = v_even;
-                fft_im[br] = v_odd;
-            }
-
-            for (int len = 2; len <= 256; len <<= 1) {
-                int half = len >> 1;
-                int step = 256 / len;
-                for (int i = 0; i < 256; i += len) {
-                    int k = 0;
-                    for (int j = 0; j < half; j++) {
-                        float wr = ctx->tw256_re[k];
-                        float wi = ctx->tw256_im[k];
-                        int idx1 = i + j;
-                        int idx2 = idx1 + half;
-                        float tr = fft_re[idx2] * wr - fft_im[idx2] * wi;
-                        float ti = fft_re[idx2] * wi + fft_im[idx2] * wr;
-                        float ur = fft_re[idx1];
-                        float ui = fft_im[idx1];
-                        fft_re[idx1] = ur + tr;
-                        fft_im[idx1] = ui + ti;
-                        fft_re[idx2] = ur - tr;
-                        fft_im[idx2] = ui - ti;
-                        k += step;
-                    }
-                }
-            }
-
-            float dc = fft_re[0] + fft_im[0];
-            power[0] = dc * dc;
-            for (int k = 1; k < 128; k++) {
-                int nk = 256 - k;
-                float zk_r = fft_re[k], zk_i = fft_im[k];
-                float zn_r = fft_re[nk], zn_i = fft_im[nk];
-                float er = 0.5f * (zk_r + zn_r);
-                float ei = 0.5f * (zk_i - zn_i);
-                float or_ = 0.5f * (zk_i + zn_i);
-                float oi = -0.5f * (zk_r - zn_r);
-                float wr = ctx->unp_re[k], wi = ctx->unp_im[k];
-                float tr = or_ * wr - oi * wi;
-                float ti = or_ * wi + oi * wr;
-                float xk_r = er + tr, xk_i = ei + ti;
-                power[k] = xk_r * xk_r + xk_i * xk_i;
-                float xnk_r = er - tr, xnk_i = -(ei - ti);
-                power[nk] = xnk_r * xnk_r + xnk_i * xnk_i;
-            }
-            float r128 = fft_re[128], i128 = fft_im[128];
-            power[128] = r128 * r128 + i128 * i128;
-
-            float* out_row = dst_base + f * 80ULL;
-            for (int m = 0; m < 80; m++) {
-                uint64_t b = ctx->mel_start[m];
-                uint64_t w0 = ctx->mel_off[m];
-                uint64_t w1 = ctx->mel_off[m + 1];
-                float energy = 0.0f;
-                for (uint64_t wi = w0; wi < w1; wi++) {
-                    energy += power[b] * ctx->mel_w[wi];
-                    b++;
-                }
-                out_row[m] = energy < log_eps ? log_eps : energy;
-            }
-            if (g_vvlogf) {
-                int n80 = 80;
-                g_vvlogf(out_row, out_row, &n80);
-            } else {
-                for (int m = 0; m < 80; m++) out_row[m] = logf(out_row[m]);
-            }
-        }
+    // Phase 2a: finish remaining frames (frame_start..nf) of Wave-1 streams first
+    while (1) {
+        size_t s = __atomic_fetch_add(&ctx->bg_w1_next, 1, __ATOMIC_RELAXED);
+        if (s >= ctx->bg_w1_end) break;
+        fbank_compute_stream_range(ctx, s, ctx->frame_start, 0, frame_buf, fft_re, fft_im, power);
+    }
+    // Phase 2b: compute all frames (0..nf) of Wave-2..N streams
+    while (1) {
+        size_t s = __atomic_fetch_add(&ctx->next_stream, 1, __ATOMIC_RELAXED);
+        if (s >= ctx->end_stream) break;
+        fbank_compute_stream_range(ctx, s, 0, 0, frame_buf, fft_re, fft_im, power);
     }
     return NULL;
 }
@@ -2684,7 +3264,13 @@ int32_t kiri_ort_parallel_fbank(
     ctx.mel_off = mel_off;
     ctx.mel_w = mel_w;
     ctx.n_streams = n_streams;
+    ctx.end_stream = n_streams;
     ctx.next_stream = 0;
+    ctx.bg_w1_next = 0;
+    ctx.bg_w1_end = 0;
+    ctx.frame_start = 0;
+    ctx.frame_limit = 0;
+    ctx.ready_frames = NULL;
 
     if (w <= 1) {
         parallel_fbank_worker(&ctx);
@@ -3252,7 +3838,7 @@ int32_t kiri_ort_parallel_encode_batched(
         model_h, num_workers, batch_size,
         all_feats, all_feats_len, feat_offsets, n_streams,
         n_frames, n_frames_len, all_enc_out, all_enc_out_len, out_offsets, out_offsets_len,
-        NULL
+        NULL, NULL
     );
 }
 
@@ -3282,7 +3868,7 @@ int32_t kiri_ort_parallel_encode_decode_batched(
             model_h, enc_workers, batch_size,
             all_feats, all_feats_len, feat_offsets, n_streams,
             n_frames, n_frames_len, all_enc_out, all_enc_out_len, out_offsets, out_offsets_len,
-            NULL
+            NULL, NULL
         );
         if (rc < 0) return rc;
         return kiri_ort_parallel_greedy_decode(
@@ -3327,7 +3913,7 @@ int32_t kiri_ort_parallel_encode_decode_batched(
         model_h, enc_workers, batch_size,
         all_feats, all_feats_len, feat_offsets, n_streams,
         n_frames, n_frames_len, all_enc_out, all_enc_out_len, out_offsets, out_offsets_len,
-        &dq
+        &dq, NULL
     );
 
     ready_q_finish(&dq);
@@ -3341,4 +3927,214 @@ int32_t kiri_ort_parallel_encode_decode_batched(
     free(dq.items);
     if (enc_rc < 0) return enc_rc;
     return dec_rc;
+}
+
+static uint64_t kiri_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+// Fully overlapped 3-stage pipeline:
+//   Stage 1 (sync): Wave-1 fbank (first B streams) on all CPU cores (~20ms)
+//   Stage 2 (async): Wave-2..N fbank on background CPU cores + GPU encoder + AMX/BLAS greedy decode
+// Reuses model-cached scratch buffers for all_feats and all_enc_out (zero per-call mmap/page-faults).
+int32_t kiri_ort_parallel_fbank_encode_decode_batched(
+    uint64_t model_h,
+    int32_t enc_workers,
+    int32_t cpu_workers,
+    int32_t batch_size,
+    float blank_penalty,
+    const float* all_samples, size_t all_samples_len,
+    const uint64_t* sample_offsets, size_t n_streams,
+    const uint64_t* sample_lens, size_t sample_lens_len,
+    const uint64_t* n_frames, size_t n_frames_len,
+    const uint64_t* feat_offsets, size_t feat_offsets_len,
+    uint64_t total_feat_elems,
+    const uint64_t* out_offsets, size_t out_offsets_len,
+    const uint64_t* n_out_frames, size_t n_out_frames_len,
+    uint64_t total_out_elems,
+    const float* window, size_t window_len,
+    const uint64_t* bit_rev256, size_t bit_rev_len,
+    const float* tw256_re, size_t tw_re_len,
+    const float* tw256_im, size_t tw_im_len,
+    const float* unp_re, size_t unp_re_len,
+    const float* unp_im, size_t unp_im_len,
+    const uint64_t* mel_start, size_t mel_start_len,
+    const uint64_t* mel_off, size_t mel_off_len,
+    const float* mel_w, size_t mel_w_len,
+    int64_t* out_tokens, size_t out_tokens_len,
+    uint64_t* out_tok_lens, size_t out_tok_lens_len,
+    uint64_t max_toks_per_stream,
+    uint64_t* out_timings_ns, size_t out_timings_len
+) {
+    (void)mel_w_len;
+    if (!model_h || !sample_offsets || !sample_lens || !n_frames || !feat_offsets ||
+        !out_offsets || !n_out_frames || !out_tokens || !out_tok_lens) return -1;
+    if (n_streams == 0) return 0;
+    if (sample_lens_len < n_streams || n_frames_len < n_streams || feat_offsets_len < n_streams ||
+        out_offsets_len < n_streams || n_out_frames_len < n_streams || out_tok_lens_len < n_streams) return -2;
+    if (window_len < 400 || bit_rev_len < 256 || tw_re_len < 128 || tw_im_len < 128 ||
+        unp_re_len < 129 || unp_im_len < 129 || mel_start_len < 80 || mel_off_len < 81) return -3;
+
+    load_accel_lib();
+    KiriOrtModel* m = (KiriOrtModel*)(uintptr_t)model_h;
+
+    size_t req_feats = (size_t)(total_feat_elems > 0 ? total_feat_elems : 1);
+    size_t req_out = (size_t)(total_out_elems > 0 ? total_out_elems : 1);
+    if (req_feats > m->scratch_feats_cap) {
+        float* nf = (float*)realloc(m->scratch_feats, req_feats * sizeof(float));
+        if (!nf) return -11;
+        m->scratch_feats = nf;
+        m->scratch_feats_cap = req_feats;
+    }
+    if (req_out > m->scratch_enc_out_cap) {
+        float* no = (float*)realloc(m->scratch_enc_out, req_out * sizeof(float));
+        if (!no) return -11;
+        m->scratch_enc_out = no;
+        m->scratch_enc_out_cap = req_out;
+    }
+
+    const float* samples_ptr = (all_samples && all_samples_len > 0) ? all_samples : m->scratch_samples;
+    if (!samples_ptr) return -1;
+
+    int32_t cw = cpu_workers > 0 ? cpu_workers : kiri_ort_num_cpus();
+    if (cw > 64) cw = 64;
+
+    uint64_t* ready_frames = (uint64_t*)calloc(n_streams, sizeof(uint64_t));
+    if (!ready_frames) return -11;
+
+    // Stream fbank in two phases on GPU providers:
+    //   Phase 1 (sync, ~4ms): first 145 frames (4 chunks) of Wave-1 (0..B-1) across all CPU cores
+    //   Phase 2 (async): finish remaining Wave-1 frames + all Wave-2..N streams while GPU runs!
+    int can_stream_fbank = (batch_size > 1 && m->native_rnnt != NULL &&
+                            (m->provider_id == 2 || m->provider_id == 3 || m->provider_id == 4)) ? 1 : 0;
+    size_t init_n = can_stream_fbank ? ((size_t)batch_size < n_streams ? (size_t)batch_size : n_streams) : n_streams;
+    uint64_t init_frames = can_stream_fbank ? (uint64_t)(m->chunk_frames + 3 * m->chunk_shift + 4) : 0;
+
+    ParallelFbankCtx fb_ctx;
+    fb_ctx.all_samples = samples_ptr;
+    fb_ctx.sample_offsets = sample_offsets;
+    fb_ctx.sample_lens = sample_lens;
+    fb_ctx.n_frames = n_frames;
+    fb_ctx.feat_offsets = feat_offsets;
+    fb_ctx.all_feats = m->scratch_feats;
+    fb_ctx.window = window;
+    fb_ctx.bit_rev256 = bit_rev256;
+    fb_ctx.tw256_re = tw256_re;
+    fb_ctx.tw256_im = tw256_im;
+    fb_ctx.unp_re = unp_re;
+    fb_ctx.unp_im = unp_im;
+    fb_ctx.mel_start = mel_start;
+    fb_ctx.mel_off = mel_off;
+    fb_ctx.mel_w = mel_w;
+    fb_ctx.n_streams = n_streams;
+    fb_ctx.end_stream = init_n;
+    fb_ctx.next_stream = 0;
+    fb_ctx.bg_w1_next = 0;
+    fb_ctx.bg_w1_end = 0;
+    fb_ctx.frame_start = 0;
+    fb_ctx.frame_limit = init_frames;
+    fb_ctx.ready_frames = ready_frames;
+
+    // Stage 1: Sync Burst-0 fbank across all CPU cores (~4ms on M1 Max)
+    uint64_t t_fb0 = kiri_now_ns();
+    int32_t fb_w = (size_t)cw > init_n ? (int32_t)init_n : cw;
+    if (fb_w <= 1) {
+        parallel_fbank_worker(&fb_ctx);
+    } else {
+        pthread_t fb_threads[64];
+        int32_t spawned = 0;
+        for (int32_t i = 0; i < fb_w; i++) {
+            if (pthread_create(&fb_threads[i], NULL, parallel_fbank_worker, &fb_ctx) == 0) spawned++;
+        }
+        for (int32_t i = 0; i < spawned; i++) pthread_join(fb_threads[i], NULL);
+    }
+    uint64_t fb_ns = kiri_now_ns() - t_fb0;
+
+    // Stage 2: Launch background fbank threads concurrently with GPU encode + greedy decode
+    pthread_t bg_fb_threads[16];
+    int32_t bg_fb_spawned = 0;
+    if (can_stream_fbank) {
+        fb_ctx.bg_w1_next = 0;
+        fb_ctx.bg_w1_end = init_n;
+        fb_ctx.frame_start = init_frames;
+        fb_ctx.frame_limit = 0;
+        fb_ctx.next_stream = init_n;
+        fb_ctx.end_stream = n_streams;
+        int32_t bg_w = cw > 2 ? cw - 2 : 1;
+        if (bg_w > 8) bg_w = 8;
+        for (int32_t i = 0; i < bg_w; i++) {
+            if (pthread_create(&bg_fb_threads[i], NULL, parallel_fbank_bg_worker, &fb_ctx) == 0) bg_fb_spawned++;
+        }
+    }
+
+    uint64_t t_enc0 = kiri_now_ns();
+    int32_t rc = 0;
+    if (batch_size <= 1 || !m->native_rnnt) {
+        rc = parallel_encode_batched_core(
+            model_h, enc_workers, batch_size,
+            m->scratch_feats, req_feats, feat_offsets, n_streams,
+            n_frames, n_frames_len, m->scratch_enc_out, req_out, out_offsets, out_offsets_len,
+            NULL, ready_frames
+        );
+        if (rc >= 0) {
+            rc = kiri_ort_parallel_greedy_decode(
+                model_h, cw, blank_penalty,
+                m->scratch_enc_out, req_out, out_offsets, n_streams,
+                n_out_frames, n_out_frames_len,
+                out_tokens, out_tokens_len, out_tok_lens, out_tok_lens_len,
+                max_toks_per_stream
+            );
+        }
+    } else {
+        ReadyDecodeQueue dq;
+        memset(&dq, 0, sizeof(dq));
+        dq.m = m;
+        dq.blank_penalty = blank_penalty;
+        dq.all_enc_out = m->scratch_enc_out;
+        dq.out_offsets = out_offsets;
+        dq.n_out_frames = n_out_frames;
+        dq.out_tokens = out_tokens;
+        dq.out_tok_lens = out_tok_lens;
+        dq.max_toks_per_stream = max_toks_per_stream;
+        dq.cap = n_streams;
+        dq.items = (size_t*)malloc(n_streams * sizeof(size_t));
+        if (!dq.items) {
+            rc = -11;
+        } else {
+            pthread_mutex_init(&dq.mu, NULL);
+            pthread_cond_init(&dq.cv, NULL);
+            int32_t dw = cw > 2 ? cw - 1 : 1;
+            if (dw > 16) dw = 16;
+            if ((size_t)dw > n_streams) dw = (int32_t)n_streams;
+            pthread_t dthreads[16];
+            int32_t dspawned = 0;
+            for (int32_t i = 0; i < dw; i++) {
+                if (pthread_create(&dthreads[i], NULL, overlapped_greedy_worker, &dq) == 0) dspawned++;
+            }
+            int32_t enc_rc = parallel_encode_batched_core(
+                model_h, enc_workers, batch_size,
+                m->scratch_feats, req_feats, feat_offsets, n_streams,
+                n_frames, n_frames_len, m->scratch_enc_out, req_out, out_offsets, out_offsets_len,
+                &dq, ready_frames
+            );
+            ready_q_finish(&dq);
+            for (int32_t i = 0; i < dspawned; i++) pthread_join(dthreads[i], NULL);
+            rc = (enc_rc < 0) ? enc_rc : dq.error_code;
+            pthread_cond_destroy(&dq.cv);
+            pthread_mutex_destroy(&dq.mu);
+            free(dq.items);
+        }
+    }
+    uint64_t enc_ns = kiri_now_ns() - t_enc0;
+
+    for (int32_t i = 0; i < bg_fb_spawned; i++) pthread_join(bg_fb_threads[i], NULL);
+    free(ready_frames);
+
+    if (out_timings_ns && out_timings_len >= 2) {
+        out_timings_ns[0] = fb_ns;
+        out_timings_ns[1] = enc_ns;
+    }
+    return rc;
 }
